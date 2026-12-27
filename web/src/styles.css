@@ -399,3 +399,151 @@ footer {
 @media (prefers-reduced-motion: reduce) {
   .balance-value, .verified-pill.sheen-once::after { animation: none !important; }
 }
+
+/* stance announcer mute toggle, arena corner (header stays one row on phones) */
+.sound-btn {
+  position: absolute; top: 14px; right: 14px; z-index: 2;
+  display: grid; place-items: center; color: var(--gold-2);
+  background: rgba(217, 180, 92, 0.08);
+}
+
+/* result popup: win gold burst / lose veil closes / draw balanced halves */
+.result-popup-backdrop {
+  position: absolute; inset: 0; z-index: 5; border-radius: 18px;
+  display: grid; place-items: center; padding: 18px;
+  background: rgba(6, 3, 16, 0.72); backdrop-filter: blur(3px);
+  animation: popupFade 0.35s ease both;
+}
+@keyframes popupFade { from { opacity: 0; } to { opacity: 1; } }
+.result-popup {
+  position: relative; overflow: hidden; text-align: center;
+  width: min(420px, 100%); padding: 34px 26px 26px; border-radius: 20px;
+  border: 1px solid var(--line);
+  background: linear-gradient(180deg, #241547, #150b2e);
+  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.65);
+  animation: popupIn 0.5s cubic-bezier(0.2, 1.4, 0.4, 1) both;
+}
+@keyframes popupIn {
+  from { opacity: 0; transform: translateY(26px) scale(0.92); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.result-popup-title {
+  font-family: var(--serif); font-size: clamp(38px, 8vw, 56px);
+  letter-spacing: 0.08em; margin: 6px 0 10px; color: var(--gold-2);
+}
+.result-popup.win .result-popup-title {
+  color: #f6d97b; text-shadow: 0 0 34px rgba(217, 180, 92, 0.85);
+  animation: winTitle 0.7s cubic-bezier(0.2, 1.6, 0.4, 1) both;
+}
+@keyframes winTitle {
+  from { opacity: 0; transform: scale(0.6); }
+  to { opacity: 1; transform: scale(1); }
+}
+.burst-particle {
+  position: absolute; left: 50%; top: 42%; width: 7px; height: 7px;
+  border-radius: 2px; background: #f6d97b; pointer-events: none;
+  box-shadow: 0 0 10px rgba(246, 217, 123, 0.9);
+  animation: burst 1.1s ease-out both;
+}
+@keyframes burst {
+  from { opacity: 1; transform: translate(-50%, -50%) rotate(0deg) scale(1); }
+  to { opacity: 0; transform: translate(calc(-50% + var(--bx)), calc(-50% + var(--by))) rotate(220deg) scale(0.4); }
+}
+.result-popup.lose { filter: saturate(0.75); }
+.result-popup.lose .result-popup-title {
+  color: #b9a8d9; animation: loseTitle 0.9s ease both;
+}
+@keyframes loseTitle {
+  from { opacity: 0; transform: translateY(-14px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.veil-panel {
+  position: absolute; top: 0; bottom: 0; width: 18%; pointer-events: none;
+  background: linear-gradient(90deg, rgba(30, 16, 64, 0.95), rgba(30, 16, 64, 0));
+}
+.veil-panel.left { left: 0; animation: veilLeft 1s ease both; }
+.veil-panel.right {
+  right: 0; transform: scaleX(-1); animation: veilLeft 1s ease both;
+}
+@keyframes veilLeft {
+  from { opacity: 0; transform: translateX(-60%); }
+  to { opacity: 1; transform: translateX(0); }
+}
+.veil-panel.right { animation-name: veilRight; }
+@keyframes veilRight {
+  from { opacity: 0; transform: scaleX(-1) translateX(-60%); }
+  to { opacity: 1; transform: scaleX(-1) translateX(0); }
+}
+.draw-half {
+  position: absolute; top: 16px; font-size: 30px; color: var(--gold-2);
+  opacity: 0.85; pointer-events: none;
+}
+.draw-half.left { left: 26px; animation: drawLeft 0.8s ease both; }
+.draw-half.right { right: 26px; animation: drawRight 0.8s ease both; }
+@keyframes drawLeft {
+  from { opacity: 0; transform: translateX(-34px); }
+  to { opacity: 0.85; transform: translateX(0); }
+}
+@keyframes drawRight {
+  from { opacity: 0; transform: translateX(34px); }
+  to { opacity: 0.85; transform: translateX(0); }
+}
+.result-popup.draw .result-popup-title { animation: drawTitle 0.8s ease both; }
+@keyframes drawTitle {
+  from { opacity: 0; transform: scale(0.94); }
+  to { opacity: 1; transform: scale(1); }
+}
+.result-popup-actions {
+  display: flex; gap: 10px; justify-content: center; flex-wrap: wrap; margin-top: 18px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .result-popup-backdrop, .result-popup, .result-popup-title,
+  .burst-particle, .veil-panel, .draw-half { animation: none !important; }
+  .burst-particle { display: none; }
+}
+
+/* final result is THE deciding moment: bigger, veil opens fully, title dominates */
+.result-popup-backdrop.win {
+  background: radial-gradient(circle at 50% 42%, rgba(217, 180, 92, 0.34), rgba(6, 3, 16, 0.8) 68%);
+}
+.result-popup-backdrop.lose {
+  background: radial-gradient(circle at 50% 42%, rgba(52, 32, 96, 0.5), rgba(3, 2, 10, 0.88) 72%);
+}
+.result-popup-backdrop.draw {
+  background: linear-gradient(90deg, rgba(88, 60, 160, 0.4), rgba(6, 3, 16, 0.8) 50%, rgba(217, 180, 92, 0.3));
+}
+.result-popup {
+  width: min(540px, 100%); padding: 46px 30px 30px;
+  border-color: rgba(217, 180, 92, 0.55);
+  box-shadow: 0 40px 110px rgba(0, 0, 0, 0.75), 0 0 70px rgba(139, 92, 246, 0.35);
+}
+.result-popup.win { box-shadow: 0 40px 110px rgba(0, 0, 0, 0.75), 0 0 90px rgba(217, 180, 92, 0.55); }
+.result-popup-title { font-size: clamp(52px, 11vw, 80px); line-height: 1.02; }
+.result-popup.win .result-popup-title {
+  background: linear-gradient(100deg, #b98a2e 20%, #fff3c4 42%, #f6d97b 55%, #b98a2e 78%);
+  background-size: 220% 100%;
+  -webkit-background-clip: text; background-clip: text; color: transparent;
+  animation: winTitle 0.7s cubic-bezier(0.2, 1.6, 0.4, 1) both, goldSheen 1.6s ease 0.35s both;
+}
+@keyframes goldSheen {
+  from { background-position: 130% 0; }
+  to { background-position: -90% 0; }
+}
+.veil-open {
+  position: absolute; top: 0; bottom: 0; width: 52%; pointer-events: none;
+  background: linear-gradient(90deg, rgba(24, 12, 54, 0.98), rgba(58, 36, 120, 0.92));
+}
+.veil-open.left { left: 0; animation: veilOpenLeft 0.9s cubic-bezier(0.3, 0.9, 0.3, 1) both; }
+.veil-open.right { right: 0; transform: scaleX(-1); animation: veilOpenRight 0.9s cubic-bezier(0.3, 0.9, 0.3, 1) both; }
+@keyframes veilOpenLeft {
+  from { opacity: 1; transform: translateX(0); }
+  to { opacity: 0; transform: translateX(-105%); }
+}
+@keyframes veilOpenRight {
+  from { opacity: 1; transform: scaleX(-1) translateX(0); }
+  to { opacity: 0; transform: scaleX(-1) translateX(-105%); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .veil-open { display: none; }
+  .result-popup.win .result-popup-title { animation: none !important; }
+}

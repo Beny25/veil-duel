@@ -934,7 +934,7 @@ export default function App() {
                 : proofBusy
                   ? `Reading duel #${duelId} events from chain…`
                   : proofError
-                    ? `Could not read duel #${duelId} events from the public RPC (${proofError}). Showing the labelled duel #1 example instead.`
+                    ? `Could not read duel #${duelId} events from the public RPC right now. Showing the labelled duel #1 example instead — close and reopen to retry.`
                     : 'Example proof from duel #1 (played end-to-end on testnet). Open a duel and this modal follows that duel instead. Open any tx: stake and stance inputs are ciphertext, and only the final result was ever publicly decrypted.'}
             </p>
             {proofTxs.map((t) => (

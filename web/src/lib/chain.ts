@@ -56,14 +56,112 @@ export const duelAbi = parseAbi([
 /** Block the duel contract was deployed at (deploy tx receipt). */
 export const DUEL_DEPLOY_BLOCK = 150_884_977n;
 /**
- * Event-log RPC. Binance's public BSC testnet RPCs reject eth_getLogs
- * ("limit exceeded" even for tiny ranges); publicnode serves it with a
- * ~10k-block range cap, so proof queries chunk at 9k blocks.
+ * Event-log RPCs, tried in order. Binance's public BSC testnet RPCs
+ * (data-seed-*) reject eth_getLogs outright ("limit exceeded", code
+ * -32005, even for a 10-block range — rechecked 27 Dec 2026), so they
+ * cannot serve proof queries and are not in this list.
+ * - publicnode: archive eth_call + ~10k-block getLogs cap.
+ * - thirdweb keyless: 1k-block getLogs cap, rate-limited, last resort.
  */
-export const LOGS_RPC = 'https://bsc-testnet-rpc.publicnode.com';
-const logsClient = createPublicClient({ chain: bscTestnet, transport: http(LOGS_RPC) });
+const LOGS_RPCS = [
+  { url: 'https://bsc-testnet-rpc.publicnode.com', chunk: 9_000n, archive: true },
+  { url: 'https://97.rpc.thirdweb.com', chunk: 1_000n, archive: false },
+] as const;
 
 export type ProofTx = { label: string; hash: string };
+
+type DuelLog = {
+  eventName: string;
+  args: Record<string, unknown>;
+  blockNumber: bigint;
+  logIndex: number;
+  transactionHash: string;
+};
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Retry a single RPC request with backoff; public RPCs flap/rate-limit. */
+async function withRetry<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
+  let lastErr: unknown;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      lastErr = e;
+      if (i < attempts - 1) await sleep(600 * (i + 1) ** 2);
+    }
+  }
+  throw lastErr;
+}
+
+async function fetchDuelProofFrom(
+  rpc: (typeof LOGS_RPCS)[number],
+  id: bigint,
+): Promise<DuelLog[]> {
+  const client = createPublicClient({ chain: bscTestnet, transport: http(rpc.url) });
+  const latest = await withRetry(() => client.getBlockNumber());
+  const getLogs = (fromBlock: bigint, toBlock: bigint) =>
+    withRetry(() =>
+      client.getContractEvents({
+        address: DUEL_ADDRESS,
+        abi: duelAbi,
+        args: { id },
+        fromBlock,
+        toBlock,
+      }),
+    ) as Promise<DuelLog[]>;
+
+  const logs: DuelLog[] = [];
+  if (rpc.archive) {
+    // Binary-search the DuelCreated block via archive duelCount() calls,
+    // so the getLogs scan starts at the duel itself instead of deploy.
+    // (Scanning deploy->latest in parallel chunks grows without bound
+    // and bursts public-RPC rate limits — the duel #5 proof failure.)
+    const countAt = (blockNumber: bigint) =>
+      withRetry(() =>
+        client.readContract({
+          address: DUEL_ADDRESS,
+          abi: duelAbi,
+          functionName: 'duelCount',
+          blockNumber,
+        }),
+      );
+    if ((await countAt(latest)) <= id) throw new Error('duel not on chain yet');
+    let lo = DUEL_DEPLOY_BLOCK;
+    let hi = latest;
+    while (lo < hi) {
+      const mid = (lo + hi) / 2n;
+      if ((await countAt(mid)) > id) hi = mid;
+      else lo = mid + 1n;
+    }
+    // Forward sequentially from creation; a duel's life is short, so
+    // this is normally one chunk. Stop at the terminal event.
+    for (let from = lo; from <= latest; from += rpc.chunk) {
+      const to = from + rpc.chunk - 1n > latest ? latest : from + rpc.chunk - 1n;
+      const batch = await getLogs(from, to);
+      logs.push(...batch);
+      if (batch.some((l) => l.eventName === 'DuelFinalized' || l.eventName === 'DuelRefunded')) break;
+    }
+  } else {
+    // No archive guarantee: scan backwards from latest in small chunks,
+    // sequentially, until DuelCreated shows up (recent duels: a chunk
+    // or two). Cap the scan so an old duel cannot spin forever here.
+    const MAX_CHUNKS = 40;
+    let to = latest;
+    for (let i = 0; i < MAX_CHUNKS && to >= DUEL_DEPLOY_BLOCK; i++) {
+      const from = to - rpc.chunk + 1n < DUEL_DEPLOY_BLOCK ? DUEL_DEPLOY_BLOCK : to - rpc.chunk + 1n;
+      const batch = await getLogs(from, to);
+      logs.push(...batch);
+      if (batch.some((l) => l.eventName === 'DuelCreated')) break;
+      if (from === DUEL_DEPLOY_BLOCK) break;
+      to = from - 1n;
+      if (i === MAX_CHUNKS - 1) throw new Error('duel events beyond fallback scan depth');
+    }
+  }
+  return logs.sort((a, b) =>
+    a.blockNumber === b.blockNumber ? a.logIndex - b.logIndex : a.blockNumber < b.blockNumber ? -1 : 1,
+  );
+}
 
 /**
  * Every tx that touched duel `id`, read live from contract events — so a
@@ -71,27 +169,16 @@ export type ProofTx = { label: string; hash: string };
  * the opponent's and the keeper's txs, not just this browser's history.
  */
 export async function fetchDuelProof(id: bigint): Promise<ProofTx[]> {
-  const latest = await logsClient.getBlockNumber();
-  const CHUNK = 9_000n;
-  const ranges: [bigint, bigint][] = [];
-  for (let from = DUEL_DEPLOY_BLOCK; from <= latest; from += CHUNK) {
-    ranges.push([from, from + CHUNK - 1n > latest ? latest : from + CHUNK - 1n]);
+  let logs: DuelLog[] | undefined;
+  for (const rpc of LOGS_RPCS) {
+    try {
+      logs = await fetchDuelProofFrom(rpc, id);
+      if (logs.length > 0) break;
+    } catch {
+      // fall through to the next RPC; error text stays human in the UI
+    }
   }
-  const batches = await Promise.all(
-    ranges.map(([fromBlock, toBlock]) =>
-      logsClient.getContractEvents({ address: DUEL_ADDRESS, abi: duelAbi, args: { id }, fromBlock, toBlock }),
-    ),
-  );
-  type DuelLog = {
-    eventName: string;
-    args: Record<string, unknown>;
-    blockNumber: bigint;
-    logIndex: number;
-    transactionHash: string;
-  };
-  const logs = (batches.flat() as unknown as DuelLog[]).sort((a, b) =>
-    a.blockNumber === b.blockNumber ? a.logIndex - b.logIndex : a.blockNumber < b.blockNumber ? -1 : 1,
-  );
+  if (!logs || logs.length === 0) throw new Error('public RPC unavailable');
 
   const labelFor = (log: DuelLog): string => {
     const args = log.args as Record<string, unknown>;
