@@ -207,6 +207,7 @@ export default function App() {
       const accounts = (await provider.request({ method: 'eth_requestAccounts' })) as Address[];
       await ensureBscTestnet();
       setAccount(accounts[0]);
+      setBalance(undefined); // never carry a peeked balance across accounts
       setNotice('Wallet connected on BSC Testnet (97). Your cUSDCMock balance stays hidden until you peek.');
     } catch (e) {
       setError(errMsg(e));
@@ -379,10 +380,13 @@ export default function App() {
       if (created.length === 0) throw new Error('DuelCreated event not found in receipt.');
       const id = String(created[0].args.id);
       logTx('Create duel (sealed stake pull)', hash, id);
+      // Stake just locked: the peeked header balance is now stale, and a
+      // revealed balance should never linger. Back to •••• until re-peek.
+      setBalance(undefined);
       setDuelIdUrl(id);
       startStage('sealed');
       await refreshDuel(id);
-      setNotice(`Duel #${id} created. Share the link (?duel=${id}) with your opponent — your stake is sealed.`);
+      setNotice(`Duel #${id} created. Share the link (?duel=${id}) with your opponent — your stake is sealed and your balance is hidden again.`);
     } catch (e) {
       setError(errMsg(e));
     } finally {
@@ -411,10 +415,11 @@ export default function App() {
       const receipt = await publicClient.waitForTransactionReceipt({ hash });
       if (receipt.status !== 'success') throw new Error(`joinDuel reverted: ${hash}`);
       logTx('Join duel (sealed stake pull)', hash, duelId);
+      setBalance(undefined); // stake locked — hide the now-stale peeked balance
       setDuelIdUrl(duelId.trim());
       startStage('sealed');
       await refreshDuel();
-      setNotice('Joined. Three rounds, stances encrypted, no peeking.');
+      setNotice('Joined. Three rounds, stances encrypted, no peeking — your balance is hidden again.');
     } catch (e) {
       setError(errMsg(e));
     } finally {
