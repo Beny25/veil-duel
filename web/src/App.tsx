@@ -486,7 +486,7 @@ export default function App() {
       {notice && !error && <div className="banner notice">{notice}</div>}
 
       <main className="grid" id="arena">
-        <aside className="card">
+        <aside className="card how-card">
           <h2>HOW IT WORKS</h2>
           <p className="muted center">3-Round Fog-of-War Duel with Zama FHE</p>
           <div className="step">
@@ -610,7 +610,7 @@ export default function App() {
           <p className="muted center small">Stake tier: 1 cUSDCMock each • Operator window: 1 hour • Testnet only, no real funds</p>
         </section>
 
-        <aside className="card">
+        <aside className="card privacy-card">
           <h2>PRIVACY STATUS</h2>
           {[
             ['👁', 'Stance', 'Hidden'],
@@ -638,7 +638,7 @@ export default function App() {
           </div>
           <h3 className="tx-title">YOUR TRANSACTIONS</h3>
           {txs.length === 0 ? (
-            <p className="muted small">No transactions yet this browser. Faucet, create, and stance txs will appear here with BscScan links.</p>
+            <p className="muted small">No transactions yet in this browser. Faucet, create, and stance txs will appear here with BscScan links.</p>
           ) : (
             txs.map((t) => (
               <a key={t.hash} className="tx-row" href={`${EXPLORER}/tx/${t.hash}`} target="_blank" rel="noreferrer">

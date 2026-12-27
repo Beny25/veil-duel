@@ -288,6 +288,10 @@ footer {
 
 @media (max-width: 1080px) {
   .grid { grid-template-columns: 1fr; }
+  /* stacked/mobile: arena first, then privacy, then how-it-works */
+  .grid .arena { order: 1; }
+  .grid .privacy-card { order: 2; }
+  .grid .how-card { order: 3; }
   .topnav { display: none; }
   .network-name { display: none; }
   .avatar { width: 82px; height: 82px; font-size: 36px; }
