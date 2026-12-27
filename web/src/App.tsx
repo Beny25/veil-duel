@@ -27,10 +27,11 @@ const PHASES = ['Open', 'Active', 'Awaiting seal', 'Sealed', 'Finalized', 'Refun
 // Contract stances: 0 Rock, 1 Paper, 2 Scissors.
 // Strike(0) beats Feint(2), Guard(1) beats Strike(0), Feint(2) beats Guard(1).
 const STANCES = [
-  { value: 0, name: 'Strike', beats: 'beats Feint', glyph: '⚔' },
-  { value: 1, name: 'Guard', beats: 'beats Strike', glyph: '⛨' },
-  { value: 2, name: 'Feint', beats: 'beats Guard', glyph: '✦' },
+  { value: 0, name: 'Strike', beats: 'beats Feint', glyph: '⚔', audio: '/audio/pick-strike.mp3' },
+  { value: 1, name: 'Guard', beats: 'beats Strike', glyph: '⛨', audio: '/audio/pick-guard.mp3' },
+  { value: 2, name: 'Feint', beats: 'beats Guard', glyph: '✦', audio: '/audio/pick-feint.mp3' },
 ] as const;
+const SOUND_KEY = 'veil_duel_sound';
 
 type Duel = {
   playerA: Address;
@@ -84,7 +85,37 @@ export default function App() {
   const [showOnboard, setShowOnboard] = useState(
     () => !localStorage.getItem(ONBOARD_KEY) && !new URLSearchParams(location.search).has('enter'),
   );
+  const [soundOn, setSoundOn] = useState(() => localStorage.getItem(SOUND_KEY) !== '0');
+  const [resultPopupDismissedFor, setResultPopupDismissedFor] = useState<string | undefined>();
+  const resultAudioPlayedFor = useRef<string | undefined>(undefined);
   const stageTimer = useRef<number | undefined>(undefined);
+  const pickAudio = useRef<HTMLAudioElement | undefined>(undefined);
+
+  const toggleSound = () => {
+    setSoundOn((prev) => {
+      localStorage.setItem(SOUND_KEY, prev ? '0' : '1');
+      if (prev) pickAudio.current?.pause();
+      return !prev;
+    });
+  };
+
+  /** Game announcer lines. Pick lines only ever fire from the player's own
+   *  stance buttons — never for the opponent/keeper. */
+  const playAnnouncer = useCallback(
+    (src: string) => {
+      if (!soundOn) return;
+      pickAudio.current?.pause();
+      const audio = new Audio(src);
+      audio.volume = 0.75;
+      pickAudio.current = audio;
+      audio.play().catch(() => {}); // a blocked play must never break the duel
+    },
+    [soundOn],
+  );
+  const playPickSound = (value: number) => {
+    const src = STANCES.find((s) => s.value === value)?.audio;
+    if (src) playAnnouncer(src);
+  };
 
   const logTx = useCallback((label: string, hash: string, forDuelId?: string) => {
     setTxs((prev) => {
@@ -430,6 +461,7 @@ export default function App() {
 
   async function submitStance(value: number) {
     if (!account || !duel) return;
+    playPickSound(value);
     setChosenStance(value);
     setBusy('stance');
     setError('');
@@ -564,6 +596,17 @@ export default function App() {
         : duel && duel.finalResult === 1
           ? 'Player A takes the pot. Both stances remain sealed forever.'
           : 'Player B takes the pot. Both stances remain sealed forever.';
+  const resultKind = draw ? 'draw' : iWon ? 'win' : iLost ? 'lose' : 'spectator';
+  const showResultPopup = finished && resultPopupDismissedFor !== duelId;
+
+  // Announcer calls the result once per duel when the popup appears.
+  // Autoplay rules may block it without a recent click — that fails silently.
+  useEffect(() => {
+    if (!showResultPopup || resultKind === 'spectator') return;
+    if (resultAudioPlayedFor.current === duelId) return;
+    resultAudioPlayedFor.current = duelId;
+    playAnnouncer(resultKind === 'win' ? '/audio/you-win.mp3' : resultKind === 'lose' ? '/audio/you-lose.mp3' : '/audio/draw.mp3');
+  }, [showResultPopup, resultKind, duelId, playAnnouncer]);
 
   // Proof modal follows the duel being opened, read from contract events
   // on chain. Local browser txs for that duel that emit no duel event
@@ -699,6 +742,29 @@ export default function App() {
         </aside>
 
         <section className="card arena">
+          <button
+            type="button"
+            className="icon-btn sound-btn"
+            title={soundOn ? 'Mute stance announcer' : 'Unmute stance announcer'}
+            aria-label={soundOn ? 'Mute stance announcer' : 'Unmute stance announcer'}
+            aria-pressed={soundOn}
+            onClick={toggleSound}
+          >
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <path d="M4 9.5v5h3.5L12 18.5v-13L7.5 9.5H4Z" />
+              {soundOn ? (
+                <>
+                  <path d="M15.5 9.2a4 4 0 0 1 0 5.6" />
+                  <path d="M18 6.8a7.4 7.4 0 0 1 0 10.4" />
+                </>
+              ) : (
+                <>
+                  <path d="M15.5 9.5l5 5" />
+                  <path d="M20.5 9.5l-5 5" />
+                </>
+              )}
+            </svg>
+          </button>
           <span className="chip center-chip">🔒 ENCRYPTED DUEL{duelId ? ` #${duelId}` : ''}</span>
           <div className="versus">
             <div className="fighter">
@@ -850,6 +916,74 @@ export default function App() {
             </div>
           </div>
           <p className="muted center small">Stake tier: 1 cUSDCMock each • Operator window: 1 hour • Testnet only, no real funds</p>
+
+          {showResultPopup && (
+            <div
+              className={`result-popup-backdrop ${resultKind}`}
+              role="dialog"
+              aria-modal="false"
+              aria-label={`Duel result: ${draw ? 'Draw' : iWon ? 'You win' : iLost ? 'You lose' : 'Finished'}`}
+              onClick={() => setResultPopupDismissedFor(duelId)}
+            >
+              <div className={`result-popup ${resultKind}`} onClick={(e) => e.stopPropagation()}>
+                {resultKind === 'win' &&
+                  Array.from({ length: 18 }, (_, i) => {
+                    const angle = (i / 18) * Math.PI * 2;
+                    const dist = 90 + ((i * 37) % 70);
+                    return (
+                      <span
+                        key={i}
+                        className="burst-particle"
+                        style={
+                          {
+                            '--bx': `${Math.cos(angle) * dist}px`,
+                            '--by': `${Math.sin(angle) * dist}px`,
+                            animationDelay: `${(i % 6) * 60}ms`,
+                          } as React.CSSProperties
+                        }
+                      />
+                    );
+                  })}
+                {resultKind === 'lose' ? (
+                  <>
+                    <span className="veil-panel left" />
+                    <span className="veil-panel right" />
+                  </>
+                ) : (
+                  <>
+                    <span className="veil-open left" />
+                    <span className="veil-open right" />
+                  </>
+                )}
+                {resultKind === 'draw' && (
+                  <>
+                    <span className="draw-half left">♟</span>
+                    <span className="draw-half right">♟</span>
+                  </>
+                )}
+                <p className="result-kicker">— RESULT UNSEALED —</p>
+                <h2 className="result-popup-title">
+                  {draw ? 'DRAW' : iWon ? 'YOU WIN' : iLost ? 'YOU LOSE' : duel!.finalResult === 1 ? 'PLAYER A WINS' : 'PLAYER B WINS'}
+                </h2>
+                <p className="muted">{resultCopy}</p>
+                <div className="result-popup-actions">
+                  <button
+                    type="button"
+                    className="btn-gold"
+                    onClick={() => {
+                      setResultPopupDismissedFor(duelId);
+                      setShowProof(true);
+                    }}
+                  >
+                    ⛨ Verified on-chain
+                  </button>
+                  <button type="button" className="btn-ghost" onClick={() => setResultPopupDismissedFor(duelId)}>
+                    Close
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
         </section>
 
         <aside className="card privacy-card">
