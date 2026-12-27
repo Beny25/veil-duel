@@ -455,7 +455,7 @@ export default function App() {
                 <path d="M3 9h13.5A2.5 2.5 0 0 1 19 11.5v1A2.5 2.5 0 0 1 16.5 15H3" />
                 <circle cx="16" cy="13.25" r="0.6" fill="currentColor" />
               </svg>
-              {short(account)}
+              <span className="wallet-address">{short(account)}</span>
             </span>
           ) : (
             <button
@@ -470,6 +470,7 @@ export default function App() {
                 <path d="M3 9h13.5A2.5 2.5 0 0 1 19 11.5v1A2.5 2.5 0 0 1 16.5 15H3" />
                 <circle cx="16" cy="13.25" r="0.6" fill="currentColor" />
               </svg>
+              <span className="wallet-label">Connect Wallet</span>
             </button>
           )}
         </div>

@@ -64,8 +64,9 @@ button:disabled { opacity: 0.55; cursor: wait; }
 .icon-btn { border: 1px solid var(--line); border-radius: 50%; width: 34px; height: 34px; flex: 0 0 auto; }
 .wallet-pill { color: var(--gold-2); font-family: ui-monospace, monospace; white-space: nowrap; }
 .wallet-btn {
-  width: 42px; height: 42px; flex: 0 0 auto; display: grid; place-items: center;
-  border: 0; border-radius: 50%; color: #2a1d05;
+  height: 42px; flex: 0 0 auto; display: inline-flex; align-items: center; gap: 8px;
+  padding: 0 18px; border: 0; border-radius: 999px; color: #2a1d05;
+  font-size: 14px; font-weight: 700; letter-spacing: 0.02em; white-space: nowrap;
   background: linear-gradient(180deg, #ffe9a8, var(--gold) 55%, #b98c34);
   box-shadow: 0 8px 22px rgba(217, 180, 92, 0.34);
   transition: transform 0.15s, box-shadow 0.15s;
@@ -310,8 +311,9 @@ footer {
   .balance-pill { padding: 6px 9px; gap: 5px; font-size: 12.5px; }
   .balance-token { display: none; }
   .coin { width: 18px; height: 18px; font-size: 10px; }
-  .wallet-btn { width: 40px; height: 40px; }
-  .wallet-pill { padding: 7px 10px; font-size: 12px; }
+  .wallet-btn { width: 40px; height: 40px; padding: 0; justify-content: center; border-radius: 50%; }
+  .wallet-label, .wallet-address { display: none; }
+  .wallet-pill { width: 40px; height: 40px; padding: 0; justify-content: center; border-radius: 50%; font-size: 12px; }
 }
 @media (max-width: 380px) {
   .brand-text { display: none; }
