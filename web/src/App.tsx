@@ -126,6 +126,9 @@ export default function App() {
   );
   const [soundOn, setSoundOn] = useState(() => localStorage.getItem(SOUND_KEY) !== '0');
   const [resultPopupDismissedFor, setResultPopupDismissedFor] = useState<string | undefined>();
+  const [finalizeError, setFinalizeError] = useState<TxError | undefined>();
+  const [finalizeDismissedFor, setFinalizeDismissedFor] = useState<string | undefined>();
+  const autoFinalizeAttemptedFor = useRef<string | undefined>(undefined);
   const resultAudioPlayedFor = useRef<string | undefined>(undefined);
   const stageTimer = useRef<number | undefined>(undefined);
   const pickAudio = useRef<HTMLAudioElement | undefined>(undefined);
@@ -175,9 +178,9 @@ export default function App() {
     setStage('idle');
   };
 
-  const refreshDuel = useCallback(async (idStr?: string) => {
+  const refreshDuel = useCallback(async (idStr?: string): Promise<Duel | undefined> => {
     const id = (idStr ?? duelId).trim();
-    if (!/^\d+$/.test(id)) return;
+    if (!/^\d+$/.test(id)) return undefined;
     // ?duel=99 before that duel exists must say "not found", never render
     // timeout buttons against an empty struct that would just revert.
     const count = (await publicClient.readContract({
@@ -189,7 +192,7 @@ export default function App() {
       setDuel(undefined);
       setDuelLoadedId(undefined);
       setDuelNotFound(true);
-      return;
+      return undefined;
     }
     const r = (await publicClient.readContract({
       address: DUEL_ADDRESS,
@@ -201,11 +204,9 @@ export default function App() {
       setDuel(undefined);
       setDuelLoadedId(undefined);
       setDuelNotFound(true);
-      return;
+      return undefined;
     }
-    setDuelNotFound(false);
-    setDuelLoadedId(id);
-    setDuel({
+    const fresh: Duel = {
       playerA: r[0],
       playerB: r[1],
       stakeAmount: r[2],
@@ -216,7 +217,11 @@ export default function App() {
       submittedA: r[7],
       submittedB: r[8],
       finalResult: Number(r[9]),
-    });
+    };
+    setDuelNotFound(false);
+    setDuelLoadedId(id);
+    setDuel(fresh);
+    return fresh;
   }, [duelId]);
 
   /** Show a tx failure as the elegant labelled popup with Try Again —
@@ -237,9 +242,13 @@ export default function App() {
 
   useEffect(() => {
     if (!duelId) return;
-    const t = window.setInterval(() => refreshDuel().catch(() => undefined), 8000);
+    // Poll faster while the result is being sealed/finalized (often by
+    // the keeper) so the result popup appears on its own, no click.
+    const ms = duel && (duel.phase === 2 || duel.phase === 3) ? 3000 : 8000;
+    const t = window.setInterval(() => refreshDuel().catch(() => undefined), ms);
     return () => window.clearInterval(t);
-  }, [duelId, refreshDuel]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [duelId, refreshDuel, duel?.phase]);
 
   // Restore an already-authorized wallet after refresh / opening a shared
   // ?duel=<id> link. eth_accounts never prompts; without this the player
@@ -753,20 +762,62 @@ export default function App() {
     }
   }
 
-  /** Seal -> publicDecrypt via relayer -> finalize with checkSignatures. */
+  /**
+   * Seal -> publicDecrypt via relayer -> finalize with checkSignatures.
+   * Runs automatically for a player when the duel reaches the final
+   * phases, inside the same processing popup as the balance peek — the
+   * result must never wait behind a "Reveal Final" button. The keeper
+   * races this flow, so chain state is re-read before every tx and
+   * after every failure: if the keeper sealed/finalized first, this
+   * quietly shows the final result instead of a revert error.
+   */
   async function sealAndFinalize() {
-    if (!account || !duel) return;
+    if (!account) return connect();
+    if (!/^\d+$/.test(duelId.trim()) || busy === 'finalize') return;
     setBusy('finalize');
     setTxError(undefined);
+    setFinalizeError(undefined);
+    setProcessing({
+      title: 'Revealing result',
+      steps: [
+        'Sealing result on-chain',
+        'Public-decrypting the result',
+        'Finalizing payout — approve in your wallet',
+      ],
+      step: 0,
+      startedAt: Math.floor(Date.now() / 1000),
+    });
+    const setStep = (step: number) => setProcessing((p) => (p ? { ...p, step } : p));
     try {
-      const wallet = makeWalletClient(account);
-      if (duel.phase === 2) {
-        const hash = await wallet.writeContract({ address: DUEL_ADDRESS, abi: duelAbi, functionName: 'sealResult', args: [BigInt(duelId)] });
-        const receipt = await publicClient.waitForTransactionReceipt({ hash });
-        if (receipt.status !== 'success') throw new Error(`sealResult reverted: ${hash}`);
-        logTx('Seal result (makePubliclyDecryptable)', hash, duelId);
-        await refreshDuel();
+      let fresh = await refreshDuel(duelId);
+      if (!fresh || fresh.phase === 4 || fresh.phase === 5) {
+        setBalance(undefined);
+        return; // already final — the result popup takes over
       }
+      if (fresh.phase < 2) {
+        setNotice('The duel is not ready to finalize yet.');
+        return;
+      }
+      const wallet = makeWalletClient(account);
+      if (fresh.phase === 2) {
+        try {
+          const hash = await wallet.writeContract({ address: DUEL_ADDRESS, abi: duelAbi, functionName: 'sealResult', args: [BigInt(duelId)] });
+          const receipt = await publicClient.waitForTransactionReceipt({ hash });
+          if (receipt.status !== 'success') throw new Error(`sealResult reverted: ${hash}`);
+          logTx('Seal result (makePubliclyDecryptable)', hash, duelId);
+        } catch (e) {
+          fresh = await refreshDuel(duelId).catch(() => undefined);
+          // Keeper sealed first: keep going. A wallet rejection is the
+          // player's own choice, though — never prompt them again.
+          if (!fresh || fresh.phase < 3 || /rejected|denied/i.test(errMsg(e))) throw e;
+        }
+        fresh = await refreshDuel(duelId);
+        if (!fresh || fresh.phase === 4 || fresh.phase === 5) {
+          setBalance(undefined);
+          return;
+        }
+      }
+      setStep(1);
       const fhevm = await getFhevm();
       const handle = (await publicClient.readContract({
         address: DUEL_ADDRESS,
@@ -784,25 +835,49 @@ export default function App() {
           proof = res.checkSignaturesArgs.decryptionProof as Hex;
           break;
         } catch (e) {
+          // Keeper may finalize while the relayer warms up — that is a
+          // finished duel, not an error.
+          fresh = await refreshDuel(duelId).catch(() => undefined);
+          if (fresh && fresh.phase === 4) {
+            setBalance(undefined);
+            return;
+          }
           if (attempt === 10) throw e;
           await new Promise((r) => setTimeout(r, 12000));
         }
       }
-      const hash = await wallet.writeContract({
-        address: DUEL_ADDRESS,
-        abi: duelAbi,
-        functionName: 'finalizeDuel',
-        args: [BigInt(duelId), clear!, proof!],
-      });
-      const receipt = await publicClient.waitForTransactionReceipt({ hash });
-      if (receipt.status !== 'success') throw new Error(`finalizeDuel reverted: ${hash}`);
-      logTx('Finalize (FHE.checkSignatures + payout)', hash, duelId);
+      setStep(2);
+      fresh = await refreshDuel(duelId);
+      if (!fresh || fresh.phase === 4 || fresh.phase === 5) {
+        setBalance(undefined);
+        return;
+      }
+      try {
+        const hash = await wallet.writeContract({
+          address: DUEL_ADDRESS,
+          abi: duelAbi,
+          functionName: 'finalizeDuel',
+          args: [BigInt(duelId), clear!, proof!],
+        });
+        const receipt = await publicClient.waitForTransactionReceipt({ hash });
+        if (receipt.status !== 'success') throw new Error(`finalizeDuel reverted: ${hash}`);
+        logTx('Finalize (FHE.checkSignatures + payout)', hash, duelId);
+      } catch (e) {
+        fresh = await refreshDuel(duelId).catch(() => undefined);
+        if (!fresh || fresh.phase !== 4) throw e; // keeper finalized first
+      }
       setBalance(undefined);
-      await refreshDuel();
+      await refreshDuel(duelId);
     } catch (e) {
-      failTx(e, () => void sealAndFinalize());
+      const fresh = await refreshDuel(duelId).catch(() => undefined);
+      if (fresh && fresh.phase === 4) {
+        setBalance(undefined);
+        return; // final result popup, never a revert error on top of it
+      }
+      setFinalizeError(describeTxError(e));
     } finally {
       setBusy('');
+      setProcessing(undefined);
     }
   }
 
@@ -827,7 +902,7 @@ export default function App() {
       await refreshDuel();
       setNotice(
         kind === 'claimStanceTimeout'
-          ? 'Stance timeout claimed. The result is sealed — public-decrypt and finalize to reveal it. No stance was opened.'
+          ? 'Stance timeout claimed. The result is sealed — the reveal popup opens by itself. No stance was opened.'
           : 'Duel refunded. Your stake returned encrypted to your cUSDCMock balance.',
       );
     } catch (e) {
@@ -871,6 +946,30 @@ export default function App() {
     resultAudioPlayedFor.current = duelId;
     playAnnouncer(resultKind === 'win' ? '/audio/you-win.mp3' : resultKind === 'lose' ? '/audio/you-lose.mp3' : '/audio/draw.mp3');
   }, [showResultPopup, resultKind, duelId, playAnnouncer]);
+
+  // Final result is a popup, never a button the player must find and
+  // click (clicking late, after the keeper finalized, only reverted).
+  // When a player's duel reaches the seal/finalize phases, the reveal
+  // popup starts by itself; polling then swaps it for the result popup.
+  useEffect(() => {
+    if (!duelMatchesInput || !duel || (duel.phase !== 2 && duel.phase !== 3)) return;
+    if (!account || !(isA || isB) || busy) return;
+    if (finalizeDismissedFor === duelId) return;
+    if (autoFinalizeAttemptedFor.current === duelId) return;
+    autoFinalizeAttemptedFor.current = duelId;
+    void sealAndFinalize();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [duelMatchesInput, duel, account, isA, isB, busy, duelId, finalizeDismissedFor]);
+
+  // One popup at a time, final result first: any error/processing card
+  // still open when the duel finalizes is cleared, never stacked on top
+  // of YOU WIN / YOU LOSE / DRAW.
+  useEffect(() => {
+    if (!finished) return;
+    setTxError(undefined);
+    setPeekError('');
+    setFinalizeError(undefined);
+  }, [finished]);
 
   // Proof modal follows the duel being opened, read from contract events
   // on chain. Local browser txs for that duel that emit no duel event
@@ -1224,9 +1323,16 @@ export default function App() {
               <button type="button" className="btn-gold small" onClick={connect}>CONNECT WALLET</button>
             </div>
           ) : duel && (duel.phase === 2 || duel.phase === 3) ? (
-            <button type="button" className="btn-gold wide" disabled={busy === 'finalize'} onClick={sealAndFinalize}>
-              {busy === 'finalize' ? 'Sealing → publicDecrypt → finalizing…' : duel.phase === 2 ? 'SEAL & REVEAL RESULT' : 'PUBLIC-DECRYPT & FINALIZE'}
-            </button>
+            (isA || isB) && finalizeDismissedFor !== duelId ? (
+              <div className="deadline-passed stance-waiting" role="status">
+                <strong>REVEALING RESULT</strong>
+                <p className="muted small">All rounds are sealed. The result opens by itself — sealing, public-decrypting, finalizing. No button to hunt for.</p>
+              </div>
+            ) : (
+              <button type="button" className="btn-gold wide" disabled={busy === 'finalize'} onClick={sealAndFinalize}>
+                {busy === 'finalize' ? 'Sealing → publicDecrypt → finalizing…' : 'REVEAL RESULT'}
+              </button>
+            )
           ) : duel && duel.phase === 5 ? (
             <div className="result">
               <p className="result-kicker">— DUEL REFUNDED —</p>
@@ -1424,7 +1530,7 @@ export default function App() {
         <span className="motto">Big dreams, small balance, heavy creativity. Humble in words, serious in code.</span>
       </footer>
 
-      {activeProcessing && (
+      {activeProcessing && !showResultPopup && (
         <div className="processing-backdrop" role="status" aria-live="polite">
           <div className="processing-card">
             <div className="veil-spinner">
@@ -1444,7 +1550,7 @@ export default function App() {
         </div>
       )}
 
-      {peekError && !activeProcessing && (
+      {peekError && !activeProcessing && !showResultPopup && (
         <div className="processing-backdrop processing-error-backdrop" role="alertdialog" aria-label="Balance peek failed">
           <div className="processing-card processing-error">
             <div className="veil-spinner veil-error">
@@ -1471,7 +1577,49 @@ export default function App() {
         </div>
       )}
 
-      {txError && !activeProcessing && (
+      {finalizeError && !activeProcessing && !showResultPopup && !peekError && (
+        <div className="processing-backdrop processing-error-backdrop" role="alertdialog" aria-label="Result reveal failed">
+          <div className="processing-card processing-error">
+            <div className="veil-spinner veil-error">
+              <img src="/logo-veil-duel.png" alt="" width={52} height={52} />
+            </div>
+            <h3>Result reveal failed</h3>
+            <p className="processing-error-msg">{finalizeError.message}</p>
+            {finalizeError.hash && (
+              <p className="processing-error-hash">
+                <a href={`${EXPLORER}/tx/${finalizeError.hash}`} target="_blank" rel="noreferrer">
+                  {short(finalizeError.hash)} ↗ BscScan
+                </a>
+              </p>
+            )}
+            <div className="processing-actions">
+              <button
+                type="button"
+                className="btn-gold"
+                onClick={() => {
+                  setFinalizeError(undefined);
+                  setFinalizeDismissedFor(undefined);
+                  void sealAndFinalize();
+                }}
+              >
+                Try Again
+              </button>
+              <button
+                type="button"
+                className="btn-ghost"
+                onClick={() => {
+                  setFinalizeError(undefined);
+                  setFinalizeDismissedFor(duelId);
+                }}
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {txError && !activeProcessing && !showResultPopup && !peekError && !finalizeError && (
         <div className="processing-backdrop processing-error-backdrop" role="alertdialog" aria-label="Transaction failed">
           <div className="processing-card processing-error">
             <div className="veil-spinner veil-error">
