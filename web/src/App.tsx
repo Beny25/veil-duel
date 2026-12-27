@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Address, Hex } from 'viem';
+import { maxUint256, parseEventLogs, type Address, type Hex } from 'viem';
 import {
   C_USDC_MOCK,
   DUEL_ADDRESS,
@@ -44,7 +44,7 @@ type Duel = {
   finalResult: number;
 };
 
-type TxLog = { label: string; hash: string };
+type TxLog = { label: string; hash: string; duelId?: string };
 type Stage = 'idle' | 'encrypting' | 'submitting' | 'sealed';
 
 const errMsg = (e: unknown) => {
@@ -56,7 +56,11 @@ export default function App() {
   const [account, setAccount] = useState<Address | undefined>();
   const [balance, setBalance] = useState<bigint | undefined>(); // undefined = hidden ••••
   const [balanceBusy, setBalanceBusy] = useState(false);
-  const [duelId, setDuelId] = useState<string>('');
+  const [duelId, setDuelId] = useState<string>(() => {
+    const q = new URLSearchParams(location.search).get('duel');
+    return q && /^\d+$/.test(q) ? q : '';
+  });
+  const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
   const [duel, setDuel] = useState<Duel | undefined>();
   const [busy, setBusy] = useState<string>('');
   const [stage, setStage] = useState<Stage>('idle');
@@ -76,9 +80,9 @@ export default function App() {
   );
   const stageTimer = useRef<number | undefined>(undefined);
 
-  const logTx = useCallback((label: string, hash: string) => {
+  const logTx = useCallback((label: string, hash: string, forDuelId?: string) => {
     setTxs((prev) => {
-      const next = [{ label, hash }, ...prev].slice(0, 12);
+      const next = [{ label, hash, duelId: forDuelId }, ...prev].slice(0, 24);
       localStorage.setItem('veil_duel_txs', JSON.stringify(next));
       return next;
     });
@@ -123,6 +127,28 @@ export default function App() {
     const t = window.setInterval(() => refreshDuel().catch(() => undefined), 8000);
     return () => window.clearInterval(t);
   }, [duelId, refreshDuel]);
+
+  // Load the duel named in ?duel=<id> on first paint (shareable / refresh-safe).
+  useEffect(() => {
+    if (duelId) refreshDuel(duelId).catch(() => undefined);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Tick once a second while a deadline matters (join / round timeout buttons).
+  useEffect(() => {
+    if (!duel || (duel.phase !== 0 && duel.phase !== 1)) return;
+    const t = window.setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
+    return () => window.clearInterval(t);
+  }, [duel]);
+
+  /** Set the duel ID and mirror it into ?duel=<id> so refresh/share keep it. */
+  const setDuelIdUrl = useCallback((id: string) => {
+    setDuelId(id);
+    const url = new URL(location.href);
+    if (id) url.searchParams.set('duel', id);
+    else url.searchParams.delete('duel');
+    history.replaceState(null, '', url);
+  }, []);
 
   async function connect() {
     setError('');
@@ -179,7 +205,11 @@ export default function App() {
     }
   }
 
-  /** Faucet: mint USDCMock -> approve -> wrap into confidential cUSDCMock. */
+  /**
+   * Faucet: mint USDCMock -> wrap into confidential cUSDCMock.
+   * The wrapper approval is a one-time max approval on the testnet mock
+   * (labelled as such), so later top-ups are just mint + wrap (2 clicks).
+   */
   async function faucet() {
     if (!account) return connect();
     setBusy('faucet');
@@ -193,7 +223,18 @@ export default function App() {
         logTx(label, hash);
       };
       await send('Faucet mint USDCMock', wallet.writeContract({ address: USDC_MOCK, abi: usdcAbi, functionName: 'mint', args: [account, FAUCET_AMOUNT] }));
-      await send('Faucet approve wrapper', wallet.writeContract({ address: USDC_MOCK, abi: usdcAbi, functionName: 'approve', args: [C_USDC_MOCK, FAUCET_AMOUNT] }));
+      const allowance = (await publicClient.readContract({
+        address: USDC_MOCK,
+        abi: usdcAbi,
+        functionName: 'allowance',
+        args: [account, C_USDC_MOCK],
+      })) as bigint;
+      if (allowance < FAUCET_AMOUNT) {
+        await send(
+          'Faucet approve wrapper (one-time max, testnet mock)',
+          wallet.writeContract({ address: USDC_MOCK, abi: usdcAbi, functionName: 'approve', args: [C_USDC_MOCK, maxUint256] }),
+        );
+      }
       await send('Faucet wrap to cUSDCMock', wallet.writeContract({ address: C_USDC_MOCK, abi: tokenAbi, functionName: 'wrap', args: [account, FAUCET_AMOUNT] }));
       setBalance(undefined);
       setNotice('10 cUSDCMock wrapped into your confidential balance. Peek with the eye — BscScan only sees ciphertext.');
@@ -252,13 +293,16 @@ export default function App() {
       });
       const receipt = await publicClient.waitForTransactionReceipt({ hash });
       if (receipt.status !== 'success') throw new Error(`createDuel reverted: ${hash}`);
-      logTx('Create duel (sealed stake pull)', hash);
-      const count = (await publicClient.readContract({ address: DUEL_ADDRESS, abi: duelAbi, functionName: 'duelCount' })) as bigint;
-      const id = String(count - 1n);
-      setDuelId(id);
+      // Read the ID from the DuelCreated event in our own receipt — never
+      // duelCount-1, which races if someone else creates a duel meanwhile.
+      const created = parseEventLogs({ abi: duelAbi, eventName: 'DuelCreated', logs: receipt.logs });
+      if (created.length === 0) throw new Error('DuelCreated event not found in receipt.');
+      const id = String(created[0].args.id);
+      logTx('Create duel (sealed stake pull)', hash, id);
+      setDuelIdUrl(id);
       startStage('sealed');
       await refreshDuel(id);
-      setNotice(`Duel #${id} created. Share the ID with your opponent — your stake is sealed.`);
+      setNotice(`Duel #${id} created. Share the link (?duel=${id}) with your opponent — your stake is sealed.`);
     } catch (e) {
       setError(errMsg(e));
     } finally {
@@ -286,7 +330,8 @@ export default function App() {
       });
       const receipt = await publicClient.waitForTransactionReceipt({ hash });
       if (receipt.status !== 'success') throw new Error(`joinDuel reverted: ${hash}`);
-      logTx('Join duel (sealed stake pull)', hash);
+      logTx('Join duel (sealed stake pull)', hash, duelId);
+      setDuelIdUrl(duelId.trim());
       startStage('sealed');
       await refreshDuel();
       setNotice('Joined. Three rounds, stances encrypted, no peeking.');
@@ -320,7 +365,7 @@ export default function App() {
       });
       const receipt = await publicClient.waitForTransactionReceipt({ hash });
       if (receipt.status !== 'success') throw new Error(`submitStance reverted: ${hash}`);
-      logTx(`Submit stance round ${duel.currentRound + 1} (ciphertext)`, hash);
+      logTx(`Submit stance round ${duel.currentRound + 1} (ciphertext)`, hash, duelId);
       startStage('sealed');
       await refreshDuel();
       setNotice('Stance sealed on-chain. Nobody can counter what nobody can read.');
@@ -343,7 +388,7 @@ export default function App() {
         const hash = await wallet.writeContract({ address: DUEL_ADDRESS, abi: duelAbi, functionName: 'sealResult', args: [BigInt(duelId)] });
         const receipt = await publicClient.waitForTransactionReceipt({ hash });
         if (receipt.status !== 'success') throw new Error(`sealResult reverted: ${hash}`);
-        logTx('Seal result (makePubliclyDecryptable)', hash);
+        logTx('Seal result (makePubliclyDecryptable)', hash, duelId);
         await refreshDuel();
       }
       const fhevm = await getFhevm();
@@ -375,9 +420,40 @@ export default function App() {
       });
       const receipt = await publicClient.waitForTransactionReceipt({ hash });
       if (receipt.status !== 'success') throw new Error(`finalizeDuel reverted: ${hash}`);
-      logTx('Finalize (FHE.checkSignatures + payout)', hash);
+      logTx('Finalize (FHE.checkSignatures + payout)', hash, duelId);
       setBalance(undefined);
       await refreshDuel();
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      setBusy('');
+    }
+  }
+
+  /** Exits: cancel (creator, Open), join timeout (Open, deadline passed),
+   *  stance timeout (Active, round deadline passed -> seals the result). */
+  async function exitDuel(kind: 'cancelDuel' | 'claimJoinTimeout' | 'claimStanceTimeout') {
+    if (!account) return connect();
+    if (!duel) return;
+    setBusy(kind);
+    setError('');
+    try {
+      const wallet = makeWalletClient(account);
+      const hash = await wallet.writeContract({ address: DUEL_ADDRESS, abi: duelAbi, functionName: kind, args: [BigInt(duelId)] });
+      const receipt = await publicClient.waitForTransactionReceipt({ hash });
+      if (receipt.status !== 'success') throw new Error(`${kind} reverted: ${hash}`);
+      logTx(
+        kind === 'cancelDuel' ? 'Cancel duel (stake refunded encrypted)' : kind === 'claimJoinTimeout' ? 'Claim join timeout (stake refunded encrypted)' : 'Claim stance timeout (result sealed)',
+        hash,
+        duelId,
+      );
+      setBalance(undefined);
+      await refreshDuel();
+      setNotice(
+        kind === 'claimStanceTimeout'
+          ? 'Stance timeout claimed. The result is sealed — public-decrypt and finalize to reveal it. No stance was opened.'
+          : 'Duel refunded. Your stake returned encrypted to your cUSDCMock balance.',
+      );
     } catch (e) {
       setError(errMsg(e));
     } finally {
@@ -391,6 +467,30 @@ export default function App() {
   const finished = duel?.phase === 4;
   const iWon = finished && ((isA && duel!.finalResult === 1) || (isB && duel!.finalResult === 2));
   const draw = finished && duel!.finalResult === 0;
+  const iLost = finished && (isA || isB) && !draw && !iWon;
+  // Honest result copy per outcome — the tavern never calls a draw a win.
+  const resultCopy = draw
+    ? 'Honours even, stakes returned. The veil keeps both secrets.'
+    : iWon
+      ? 'Your sealed stance prevailed. Stances remain sealed forever.'
+      : iLost
+        ? 'The veil favoured your opponent this time. Your stance stays sealed forever.'
+        : duel && duel.finalResult === 1
+          ? 'Player A takes the pot. Both stances remain sealed forever.'
+          : 'Player B takes the pot. Both stances remain sealed forever.';
+
+  // Proof modal follows the duel played in this browser; duel #1 is only
+  // the labelled example before any local duel tx exists.
+  const localProofId = duelId && txs.some((t) => t.duelId === duelId)
+    ? duelId
+    : txs.find((t) => t.duelId)?.duelId;
+  const proofTxs = localProofId
+    ? txs.filter((t) => t.duelId === localProofId).slice().reverse()
+    : [...PROOF_TXS];
+
+  const joinSecsLeft = duel ? Number(duel.joinDeadline) - now : 0;
+  const roundSecsLeft = duel ? Number(duel.roundDeadline) - now : 0;
+  const fmtLeft = (s: number) => (s <= 0 ? 'passed' : s >= 3600 ? `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m left` : s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s left` : `${s}s left`);
 
   const closeOnboard = () => {
     localStorage.setItem(ONBOARD_KEY, '1');
@@ -440,7 +540,7 @@ export default function App() {
             <button
               type="button"
               className="plus"
-              title="Faucet: mint + wrap 10 cUSDCMock"
+              title="Faucet: mint + wrap 10 cUSDCMock (one-time max approval on the testnet mock, then 2 clicks)"
               aria-label="Faucet: mint and wrap 10 cUSDCMock"
               onClick={faucet}
               disabled={busy === 'faucet'}
@@ -566,7 +666,7 @@ export default function App() {
             <div className="result">
               <p className="result-kicker">— RESULT UNSEALED —</p>
               <h2 className="result-title">{draw ? 'DRAW' : iWon ? 'YOU WIN' : isA || isB ? 'YOU LOSE' : duel!.finalResult === 1 ? 'PLAYER A WINS' : 'PLAYER B WINS'}</h2>
-              <p className="muted">Your sealed stance prevailed. Stances remain sealed forever.</p>
+              <p className="muted">{resultCopy}</p>
               <div className="payout-box">
                 <span>🔒 Encrypted Payout</span>
                 <b>••••••••</b>
@@ -591,7 +691,38 @@ export default function App() {
             <button type="button" className="btn-gold wide" disabled={busy === 'finalize'} onClick={sealAndFinalize}>
               {busy === 'finalize' ? 'Sealing → publicDecrypt → finalizing…' : duel.phase === 2 ? 'SEAL & REVEAL RESULT' : 'PUBLIC-DECRYPT & FINALIZE'}
             </button>
+          ) : duel && duel.phase === 5 ? (
+            <div className="result">
+              <p className="result-kicker">— DUEL REFUNDED —</p>
+              <p className="muted">The stake returned encrypted to the creator. The tavern takes nothing.</p>
+            </div>
           ) : null}
+
+          {duel && duel.phase === 0 && (
+            <div className="exit-row">
+              <span className="muted small">Waiting for an opponent • join deadline {fmtLeft(joinSecsLeft)}</span>
+              {isA && (
+                <button type="button" className="btn-ghost" disabled={!!busy} onClick={() => exitDuel('cancelDuel')}>
+                  {busy === 'cancelDuel' ? 'Cancelling…' : 'CANCEL DUEL'}
+                </button>
+              )}
+              {joinSecsLeft <= 0 && (
+                <button type="button" className="btn-ghost" disabled={!!busy} onClick={() => exitDuel('claimJoinTimeout')}>
+                  {busy === 'claimJoinTimeout' ? 'Claiming…' : 'CLAIM JOIN TIMEOUT'}
+                </button>
+              )}
+            </div>
+          )}
+          {duel && duel.phase === 1 && (
+            <div className="exit-row">
+              <span className="muted small">Round {duel.currentRound + 1} deadline {fmtLeft(roundSecsLeft)}</span>
+              {roundSecsLeft <= 0 && (
+                <button type="button" className="btn-ghost" disabled={!!busy} onClick={() => exitDuel('claimStanceTimeout')}>
+                  {busy === 'claimStanceTimeout' ? 'Claiming…' : 'CLAIM STANCE TIMEOUT'}
+                </button>
+              )}
+            </div>
+          )}
 
           <div className="actions">
             <button type="button" className="btn-gold" disabled={!!busy} onClick={createDuel}>
@@ -599,7 +730,15 @@ export default function App() {
             </button>
             <div className="join-box">
               <input value={duelId} onChange={(e) => setDuelId(e.target.value.replace(/[^0-9]/g, ''))} placeholder="Duel ID" inputMode="numeric" />
-              <button type="button" className="btn-ghost" disabled={!!busy} onClick={() => refreshDuel().catch((e) => setError(errMsg(e)))}>
+              <button
+                type="button"
+                className="btn-ghost"
+                disabled={!!busy}
+                onClick={() => {
+                  setDuelIdUrl(duelId.trim());
+                  refreshDuel().catch((e) => setError(errMsg(e)));
+                }}
+              >
                 Load
               </button>
               <button type="button" className="btn-ghost" disabled={!!busy} onClick={joinDuel}>
@@ -687,10 +826,11 @@ export default function App() {
             <h2>VERIFIED ON-CHAIN</h2>
             <p className="muted center">FHE.checkSignatures • BSC Testnet (97) • duel contract {short(DUEL_ADDRESS)}</p>
             <p className="small">
-              Real proof from duel #1 (played end-to-end on testnet). Open any tx: stake and stance inputs are
-              ciphertext, and only the final result was ever publicly decrypted.
+              {localProofId
+                ? `Proof from duel #${localProofId}, played in this browser. Open any tx: stake and stance inputs are ciphertext, and only the final result was ever publicly decrypted.`
+                : 'Example proof from duel #1 (played end-to-end on testnet). Play a duel here and this modal follows your duel instead. Open any tx: stake and stance inputs are ciphertext, and only the final result was ever publicly decrypted.'}
             </p>
-            {PROOF_TXS.map((t) => (
+            {proofTxs.map((t) => (
               <a key={t.hash} className="tx-row" href={`${EXPLORER}/tx/${t.hash}`} target="_blank" rel="noreferrer">
                 <span>{t.label}</span>
                 <code>{short(t.hash)}</code>

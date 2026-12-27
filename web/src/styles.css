@@ -194,6 +194,10 @@ button:disabled { opacity: 0.55; cursor: wait; }
 .stance small { color: var(--muted); }
 
 .actions { display: flex; gap: 14px; justify-content: center; margin-top: 24px; flex-wrap: wrap; }
+.exit-row {
+  display: flex; gap: 12px; justify-content: center; align-items: center;
+  margin-top: 18px; flex-wrap: wrap; text-align: center;
+}
 .btn-gold {
   border: 0; border-radius: 999px; padding: 15px 34px; font-family: var(--serif);
   letter-spacing: 0.1em; font-size: 16px; color: #2a1d05; font-weight: 700;
