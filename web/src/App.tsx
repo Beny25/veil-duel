@@ -17,6 +17,7 @@ import {
   injectedProvider,
   makeWalletClient,
   publicClient,
+  readBalanceHandle,
   short,
   tokenAbi,
   usdcAbi,
@@ -300,16 +301,10 @@ export default function App() {
       const signer = accounts[0];
       if (!signer) throw new Error('[signer] No account returned by wallet.');
       if (signer.toLowerCase() !== account.toLowerCase()) setAccount(signer);
-      const handle = (await withTimeout(
-        publicClient.readContract({
-          address: C_USDC_MOCK,
-          abi: tokenAbi,
-          functionName: 'confidentialBalanceOf',
-          args: [signer],
-        }),
-        15_000,
-        '[KMS/relayer communication] balance handle read',
-      )) as Hex;
+      // Read-only eth_call over public RPCs with fallback — never the
+      // wallet provider, never one endpoint. The wallet only signs the
+      // permit below.
+      const handle = await readBalanceHandle(signer);
       if (/^0x0+$/.test(handle)) {
         setBalance(0n);
         setNotice('No confidential balance yet — use the + faucet, then peek again.');

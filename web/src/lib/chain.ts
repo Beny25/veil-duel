@@ -10,6 +10,7 @@ import {
   type Address,
   type CustomTransport,
   type EIP1193Provider,
+  type Hex,
   type WalletClient,
 } from 'viem';
 import { bscTestnet, sepolia } from 'viem/chains';
@@ -19,7 +20,17 @@ export const C_USDC_MOCK = '0xbD875FBC6048461f703691793049Da082CeF9e78' as Addre
 export const USDC_MOCK = '0xF468c93b4F9c5Fc72698d0674B7C5c61ceD124DC' as Address;
 export const STAKE = 1_000_000n; // 1 cUSDCMock (6 decimals), public tier
 export const FAUCET_AMOUNT = 10_000_000n; // 10 USDCMock -> wrap to cUSDCMock
-export const BSC_RPC = 'https://data-seed-prebsc-1-s1.binance.org:8545';
+// Standard-port (443) public RPC. The old Binance data-seed endpoint on
+// port 8545 hangs from some mobile networks / in-app wallet browsers
+// (OKX mobile balance peek timed out at 15s, 28 Dec 2026), so it is not
+// used for reads anymore.
+export const BSC_RPC = 'https://bsc-testnet-rpc.publicnode.com';
+/** Read-only RPCs for the balance-handle read, tried in order. */
+export const READ_RPCS = [
+  'https://bsc-testnet-rpc.publicnode.com',
+  'https://97.rpc.thirdweb.com',
+  'https://bsc-testnet.drpc.org',
+] as const;
 export const SEPOLIA_RPC = 'https://ethereum-sepolia-rpc.publicnode.com';
 export const EXPLORER = 'https://testnet.bscscan.com';
 
@@ -228,6 +239,40 @@ export const usdcAbi = parseAbi([
 ]);
 
 export const publicClient = createPublicClient({ chain: bscTestnet, transport: http(BSC_RPC) });
+
+/**
+ * Encrypted balance handle for `account`, read over public RPCs with
+ * sequential fallback. This is a read-only eth_call, so it must not
+ * depend on the wallet provider or on one RPC endpoint: a single
+ * endpoint hanging (data-seed :8545 from OKX mobile) froze the eye
+ * peek before the permit signature was ever requested. The wallet is
+ * only needed afterwards, to sign the decryption permit.
+ */
+export async function readBalanceHandle(account: Address): Promise<Hex> {
+  for (const url of READ_RPCS) {
+    try {
+      const client = createPublicClient({
+        chain: bscTestnet,
+        transport: http(url, { timeout: 7_000, retryCount: 0 }),
+      });
+      return (await withTimeout(
+        client.readContract({
+          address: C_USDC_MOCK,
+          abi: tokenAbi,
+          functionName: 'confidentialBalanceOf',
+          args: [account],
+        }),
+        8_000,
+        '[KMS/relayer communication] balance handle read',
+      )) as Hex;
+    } catch {
+      // fall through to the next public RPC
+    }
+  }
+  throw new Error(
+    '[KMS/relayer communication] Balance handle read failed on every public RPC. Check your connection and try again.',
+  );
+}
 
 declare global {
   interface Window {
