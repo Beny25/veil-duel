@@ -220,11 +220,23 @@ export default function App() {
     setBalanceBusy(true);
     setError('');
     try {
+      // The permit is EIP-712 with domain chainId 97 and signerAddress =
+      // account. If the wallet switched chain or account after connect,
+      // signing fails (or recovers to a different address) before the KMS
+      // is ever contacted — so re-assert chain 97 and refresh the active
+      // account right before signing, not just at connect time.
+      await ensureBscTestnet();
+      const provider = injectedProvider();
+      if (!provider) throw new Error('No injected wallet found. Install MetaMask or Rabby, then reload.');
+      const accounts = (await provider.request({ method: 'eth_requestAccounts' })) as Address[];
+      const signer = accounts[0];
+      if (!signer) throw new Error('No account returned by wallet.');
+      if (signer.toLowerCase() !== account.toLowerCase()) setAccount(signer);
       const handle = (await publicClient.readContract({
         address: C_USDC_MOCK,
         abi: tokenAbi,
         functionName: 'confidentialBalanceOf',
-        args: [account],
+        args: [signer],
       })) as Hex;
       if (/^0x0+$/.test(handle)) {
         setBalance(0n);
@@ -236,8 +248,8 @@ export default function App() {
         contractAddresses: [C_USDC_MOCK],
         startTimestamp: Math.floor(Date.now() / 1000),
         durationSeconds: 86400, // permit duration must be whole days
-        signerAddress: account,
-        signer: makeWalletClient(account),
+        signerAddress: signer,
+        signer: makeWalletClient(signer),
         transportKeyPair,
       });
       const clear = await fhevm.decryptValue({
@@ -248,7 +260,26 @@ export default function App() {
       });
       setBalance(BigInt(clear.value as bigint));
     } catch (e) {
-      setError(`Balance peek failed: ${errMsg(e)}`);
+      // Name the failing stage honestly: signer/signature errors happen in
+      // the wallet before any KMS call; only relayer/network failures are
+      // KMS communication. The SDK's "not in the list of kms signers" here
+      // means the permit signature recovered to a different address than
+      // signerAddress (e.g. account switched in the wallet).
+      const m = e instanceof Error ? e.message : String(e);
+      const code = (e as { code?: number })?.code;
+      if (code === 4001 || /user rejected|user denied/i.test(m)) {
+        setError('Balance peek failed [signer]: signature rejected in wallet. The KMS was never contacted.');
+      } else if (/not in the list of kms signers|UnknownSigner/i.test(m)) {
+        setError(
+          'Balance peek failed [signature]: permit signature does not match the active wallet account. Reconnect the wallet, stay on BSC Testnet (97), and peek again. This is not a KMS communication error.',
+        );
+      } else if (/chainId|chain.*mismatch|switch.*chain/i.test(m)) {
+        setError('Balance peek failed [signer]: wallet is not on BSC Testnet (97). Switch chain and peek again.');
+      } else if (/fetch|network|relayer|timeout|HTTP|Failed to fetch/i.test(m)) {
+        setError(`Balance peek failed [KMS/relayer communication]: ${errMsg(e)}`);
+      } else {
+        setError(`Balance peek failed: ${errMsg(e)}`);
+      }
     } finally {
       setBalanceBusy(false);
     }
