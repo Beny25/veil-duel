@@ -401,8 +401,8 @@ export default function App() {
     <div className="page">
       <header className="topbar">
         <div className="brand">
-          <span className="brand-mark">◆</span>
-          <div>
+          <img className="brand-logo" src="/logo-veil-duel.png" alt="Veil Duel logo" width={48} height={48} />
+          <div className="brand-text">
             <strong>VEIL DUEL</strong>
             <small>CONFIDENTIAL DUEL</small>
           </div>
@@ -413,22 +413,64 @@ export default function App() {
           <a href="https://github.com/Beny25/veil-duel" target="_blank" rel="noreferrer">Docs</a>
         </nav>
         <div className="top-actions">
-          <span className="pill">⬢ BSC Testnet <b>97</b></span>
-          <button type="button" className="icon-btn" title="How it works" onClick={() => setShowOnboard(true)}>?</button>
+          <span className="pill network-pill" title="BSC Testnet, chain 97">⬢ <span className="network-name">BSC Testnet</span> <b>97</b></span>
+          <button type="button" className="icon-btn" title="How it works" aria-label="How it works" onClick={() => setShowOnboard(true)}>?</button>
           <span className="pill balance-pill">
-            <span className="coin">C</span> cUSDCMock{' '}
+            <span className="coin" aria-hidden="true">C</span>
+            <span className="balance-token">cUSDCMock</span>
             <b>{balance === undefined ? '••••' : fmtCusd(balance)}</b>
-            <button type="button" className="eye" title="Peek your own balance (userDecrypt permit)" onClick={peekBalance} disabled={balanceBusy}>
-              {balanceBusy ? '…' : balance === undefined ? '👁' : '🙈'}
+            <button
+              type="button"
+              className="eye"
+              title="Peek your own balance (userDecrypt permit)"
+              aria-label={balance === undefined ? 'Peek your own cUSDCMock balance' : 'Hide your cUSDCMock balance'}
+              onClick={peekBalance}
+              disabled={balanceBusy}
+            >
+              {balanceBusy ? (
+                '…'
+              ) : (
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" />
+                  <circle cx="12" cy="12" r="3" />
+                  {balance !== undefined && <path d="M4 4l16 16" />}
+                </svg>
+              )}
             </button>
-            <button type="button" className="plus" title="Faucet: mint + wrap 10 cUSDCMock" onClick={faucet} disabled={busy === 'faucet'}>
+            <button
+              type="button"
+              className="plus"
+              title="Faucet: mint + wrap 10 cUSDCMock"
+              aria-label="Faucet: mint and wrap 10 cUSDCMock"
+              onClick={faucet}
+              disabled={busy === 'faucet'}
+            >
               {busy === 'faucet' ? '…' : '+'}
             </button>
           </span>
           {account ? (
-            <span className="pill wallet-pill">{short(account)}</span>
+            <span className="pill wallet-pill" title={`Connected: ${account}`} aria-label={`Wallet connected: ${short(account)}`}>
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h12A2.5 2.5 0 0 1 20 7.5v9A2.5 2.5 0 0 1 17.5 19h-12A2.5 2.5 0 0 1 3 16.5Z" />
+                <path d="M3 9h13.5A2.5 2.5 0 0 1 19 11.5v1A2.5 2.5 0 0 1 16.5 15H3" />
+                <circle cx="16" cy="13.25" r="0.6" fill="currentColor" />
+              </svg>
+              {short(account)}
+            </span>
           ) : (
-            <button type="button" className="btn-gold small" onClick={connect}>Connect Wallet</button>
+            <button
+              type="button"
+              className="wallet-btn"
+              title="Connect Wallet"
+              aria-label="Connect Wallet"
+              onClick={connect}
+            >
+              <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h12A2.5 2.5 0 0 1 20 7.5v9A2.5 2.5 0 0 1 17.5 19h-12A2.5 2.5 0 0 1 3 16.5Z" />
+                <path d="M3 9h13.5A2.5 2.5 0 0 1 19 11.5v1A2.5 2.5 0 0 1 16.5 15H3" />
+                <circle cx="16" cy="13.25" r="0.6" fill="currentColor" />
+              </svg>
+            </button>
           )}
         </div>
       </header>
