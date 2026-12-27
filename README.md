@@ -52,8 +52,11 @@ owner cannot touch stakes or payouts.
 | Duel #1 create / join | `0x8a673fd49da61d91d7792a4aa744e25f5ebed8e633883997f6f7492a06554a24` / `0xdaa3e9a7cef5f232ed9c4403312d4ec79e0d6ae1697dbd2d547350dcac07c7e5` |
 | Duel #1 seal / finalize | `0xea32758d76e8a6ea8cd035fb24b78005b35abf4798ef0d5c42904c63c662dae0` / `0x3e2886d93213c979bb03fb5411ca525a61dc01d896684f42d2b5820afb731853` |
 
-Two full duels have already run end-to-end on BSC testnet with real
-encrypted stakes, stances, and payouts. Local tests: **13/13 passing**.
+Duels **#0 through #6** have already run end-to-end on BSC testnet with
+real encrypted stakes, stances, and payouts — draws, wins, and losses
+alike. Local tests: **13/13 passing**. The contract source is verified
+on Sourcify with an **exact match** (creation + runtime), so judges can
+audit exactly what is deployed.
 
 > **Honest note on the token:** the official confidential token on BSC
 > testnet today is **cUSDCMock**, not cUSDT — no official cUSDT wrapper
@@ -84,14 +87,41 @@ relayer, and finalizes on-chain.
 
 ## Web demo (premium tavern UI)
 
-The demo frontend lives in [`web/`](web/) — Vite + React, deployable to
+**Live demo: https://veil-duel-wheat.vercel.app/** (OG embed included,
+so the link previews properly on X, Telegram, and Discord.)
+
+The demo frontend lives in [`web/`](web/) — Vite + React, deployed to
 Vercel as a static site (root directory `web`). Connect a BSC testnet
 wallet, faucet-wrap 10 cUSDCMock in one click, peek your own encrypted
 balance with the eye button (`userDecrypt` permit — BscScan only ever
 sees ciphertext), create or join a duel, submit encrypted stances with
 an honest Encrypting → Submitting → Sealed progress, then seal →
-`publicDecrypt` → finalize. The "Verified on-chain" pill opens BscScan
-proof for every step.
+`publicDecrypt` → finalize.
+
+Judge-facing details, because a demo should prove itself:
+
+- **Proof follows the duel you open.** The "Verified on-chain" modal
+  reads the contract's events for that duel id straight from the chain,
+  so opening `?duel=5` from any browser shows every transaction of duel
+  #5 — including the keeper's — with BscScan links. Nothing depends on
+  the browser that played it.
+- **Shareable duel links.** `?duel=<id>` loads that duel directly and
+  survives refresh; typing a new id updates the URL. A duel that does
+  not exist says "Duel not found" instead of offering buttons that
+  would revert, and a round past its deadline shows "Deadline Passed"
+  instead of a stance picker that would fail.
+- **Balance re-hides itself.** After a stake locks (and after faucet,
+  finalize, or cancel), the header balance returns to `••••` — an
+  opened balance never sits on screen stale. Click the eye to peek
+  again; the blur-to-sharp decrypt is the money shot.
+- **Arcade soul, tavern skin.** Light CSS animations (veil breathing
+  while you wait, stance sealing in, gold sheen on the Verified pill),
+  an announcer that calls *"You pick Strike!"* when you choose, and a
+  Street-Fighter-style **YOU WIN / YOU LOSE / DRAW** popup at the final
+  reveal — the deciding moment gets the biggest stage. Mute toggle in
+  the arena corner; `prefers-reduced-motion` is respected.
+- **COOP/COEP headers** (`vercel.json`) make the page cross-origin
+  isolated, opening the door to multi-threaded FHEVM WASM.
 
 ```bash
 cd web
@@ -100,8 +130,18 @@ npm run build   # production build
 npm run dev     # local dev
 ```
 
-> Live URL: pending Vercel deployment — the build is ready and verified
-> locally; this line will carry the public demo link once deployed.
+## The keeper is always at the bar
+
+A keeper bot watches the contract around the clock. Create a duel and
+the keeper's testnet wallet ("Tester") auto-accepts within about a
+minute, stakes the same tier, plays all three rounds with **random
+stances** — it cannot see yours, they are ciphertext — then seals and
+finalizes. Judges never wait for an opponent, and nobody's stance is
+ever opened: win or lose, you never learn what the other side picked.
+That is the point of the veil.
+
+Demo video and X thread: coming with the hackathon submission — links
+will land here once published, not before.
 
 ## Docs
 
