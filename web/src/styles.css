@@ -297,7 +297,13 @@ button:disabled { opacity: 0.55; cursor: wait; }
 .progress span.on { color: var(--gold-2); font-weight: 600; }
 .progress small { display: block; margin-top: 8px; color: var(--muted); }
 
-.stances { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-top: 20px; }
+.stance-panel { margin-top: 18px; }
+.stance-prompt {
+  margin: 0; text-align: center; color: var(--gold-2); font-family: var(--serif);
+  font-weight: 700; letter-spacing: 0.18em;
+}
+.stance-waiting .btn-gold { margin-top: 10px; }
+.stances { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-top: 12px; }
 .stance {
   padding: 20px 10px; border-radius: 16px; color: var(--text);
   border: 1px solid rgba(167, 139, 250, 0.4);
@@ -419,7 +425,13 @@ footer {
   .network-name { display: none; }
   .avatar { width: 82px; height: 82px; font-size: 36px; }
   .round { width: 88px; height: 88px; }
-  .stances { grid-template-columns: 1fr; }
+  /* Keep all three moves in one compact row on phones: stacking them
+     buried the actual turn controls far below the arena fold. */
+  .stances { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+  .stance { padding: 14px 4px; border-radius: 13px; }
+  .stance .glyph { font-size: 24px; }
+  .stance strong { font-size: 11px; letter-spacing: 0.08em; }
+  .stance small { display: block; font-size: 10.5px; line-height: 1.35; }
   .actions { flex-direction: column; align-items: stretch; }
   .join-box { justify-content: center; }
 }

@@ -241,6 +241,43 @@ export default function App() {
     return () => window.clearInterval(t);
   }, [duelId, refreshDuel]);
 
+  // Restore an already-authorized wallet after refresh / opening a shared
+  // ?duel=<id> link. eth_accounts never prompts; without this the player
+  // looks like a spectator, so stance cards vanish and Create unlocks
+  // even though the wallet is still connected in OKX/MetaMask.
+  useEffect(() => {
+    const provider = injectedProvider();
+    if (!provider) return;
+    let cancelled = false;
+    const applyAccounts = (accounts: Address[]) => {
+      if (cancelled) return;
+      setAccount(accounts[0]);
+      setBalance(undefined); // a peeked balance never survives account changes
+      setChosenStance(undefined);
+      setShowWalletMenu(false);
+    };
+    const restore = () =>
+      withTimeout(
+        provider.request({ method: 'eth_accounts' }) as Promise<Address[]>,
+        5_000,
+        '[signer] wallet account restore',
+      )
+        .then((accounts) => {
+          if (accounts[0]) applyAccounts(accounts);
+        })
+        .catch(() => undefined);
+    void restore();
+    // Some in-app wallet browsers inject/authorize a beat after first paint.
+    const retry = window.setTimeout(() => void restore(), 800);
+    const onAccountsChanged = (accounts: Address[]) => applyAccounts(accounts);
+    provider.on?.('accountsChanged', onAccountsChanged);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(retry);
+      provider.removeListener?.('accountsChanged', onAccountsChanged);
+    };
+  }, []);
+
   // Load ?duel=<id> on first paint, and whenever a new ID is typed
   // (debounced so typing "99" doesn't flash duel 9 first).
   useEffect(() => {
@@ -804,9 +841,12 @@ export default function App() {
   const isB = !!account && !!duel && account.toLowerCase() === duel.playerB.toLowerCase();
   const mySubmitted = duel ? (isA ? duel.submittedA : isB ? duel.submittedB : false) : false;
   const finished = duel?.phase === 4;
-  // Create locks while my duel is Open/Active/sealing; frees again once
-  // Finalized or Refunded. Spectating someone else's duel never locks it.
-  const myDuelLive = (isA || isB) && !!duel && duel.phase < 4;
+  const duelMatchesInput = !!duel && duelLoadedId === duelId.trim();
+  // Create locks while my displayed duel is Open/Active/sealing; frees
+  // again once Finalized or Refunded. Spectating never locks it.
+  const myDuelLive = duelMatchesInput && (isA || isB) && duel!.phase < 4;
+  const myTurnToSubmit =
+    duelMatchesInput && duel!.phase === 1 && (isA || isB) && !mySubmitted;
   const iWon = finished && ((isA && duel!.finalResult === 1) || (isB && duel!.finalResult === 2));
   const draw = finished && duel!.finalResult === 0;
   const iLost = finished && (isA || isB) && !draw && !iWon;
@@ -849,7 +889,6 @@ export default function App() {
   // Join is only for someone else's Open duel that I have not entered.
   // My own waiting duel (or any duel I am already in) locks the button
   // with a status label — clicking Join on your own duel only errors.
-  const duelMatchesInput = !!duel && duelLoadedId === duelId.trim();
   const inThisDuel = duelMatchesInput && (isA || isB);
   const joinOpenForMe = duelMatchesInput && duel!.phase === 0 && !inThisDuel && joinSecsLeft > 0;
   const joinLabel =
@@ -1160,15 +1199,29 @@ export default function App() {
               <strong>DEADLINE PASSED</strong>
               <p className="muted small">Round {duel.currentRound + 1} is closed — stance buttons are gone so nobody pays gas for a revert. Claim the stance timeout below to seal the result.</p>
             </div>
-          ) : duel && duel.phase === 1 && (isA || isB) && !mySubmitted ? (
-            <div className="stances">
-              {STANCES.map((s, i) => (
-                <button key={s.value} type="button" style={{ animationDelay: `${i * 90}ms` }} className={`stance ${chosenStance === s.value && busy === 'stance' ? 'chosen' : ''}`} disabled={busy === 'stance'} onClick={() => submitStance(s.value)}>
-                  <span className="glyph">{s.glyph}</span>
-                  <strong>{s.name.toUpperCase()}</strong>
-                  <small>{s.beats} • FHE encrypted euint8</small>
-                </button>
-              ))}
+          ) : myTurnToSubmit && roundSecsLeft > 0 ? (
+            <div className="stance-panel" aria-label={`Choose your stance for round ${duel!.currentRound + 1}`}>
+              <p className="stance-prompt">YOUR MOVE · ROUND {duel!.currentRound + 1}</p>
+              <div className="stances">
+                {STANCES.map((s, i) => (
+                  <button key={s.value} type="button" style={{ animationDelay: `${i * 90}ms` }} className={`stance ${chosenStance === s.value && busy === 'stance' ? 'chosen' : ''}`} disabled={busy === 'stance'} onClick={() => submitStance(s.value)}>
+                    <span className="glyph">{s.glyph}</span>
+                    <strong>{s.name.toUpperCase()}</strong>
+                    <small>{s.beats} • FHE encrypted euint8</small>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : duelMatchesInput && duel!.phase === 1 && (isA || isB) && mySubmitted ? (
+            <div className="deadline-passed stance-waiting">
+              <strong>STANCE SEALED</strong>
+              <p className="muted small">Your round {duel!.currentRound + 1} move is encrypted on-chain. Waiting for your opponent.</p>
+            </div>
+          ) : duelMatchesInput && duel!.phase === 1 && !account && roundSecsLeft > 0 ? (
+            <div className="deadline-passed stance-waiting">
+              <strong>CONNECT WALLET TO PLAY</strong>
+              <p className="muted small">This duel is active. Connect the player wallet and your Strike / Guard / Feint cards will appear here.</p>
+              <button type="button" className="btn-gold small" onClick={connect}>CONNECT WALLET</button>
             </div>
           ) : duel && (duel.phase === 2 || duel.phase === 3) ? (
             <button type="button" className="btn-gold wide" disabled={busy === 'finalize'} onClick={sealAndFinalize}>
