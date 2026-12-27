@@ -140,8 +140,9 @@ finalizes. Judges never wait for an opponent, and nobody's stance is
 ever opened: win or lose, you never learn what the other side picked.
 That is the point of the veil.
 
-Demo video and X thread: coming with the hackathon submission — links
-will land here once published, not before.
+- **Demo video:** https://youtu.be/5035shqN-0Y — *Veil Duel Demo —
+  Only the Winner Is Revealed | BNB Chain x Zama FHEVM*
+- **X thread:** https://x.com/Alidepok1/status/2137207264746323996
 
 ## Docs
 
