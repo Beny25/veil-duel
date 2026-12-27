@@ -83,6 +83,8 @@ export default function App() {
       return [];
     }
   });
+  const [showWalletMenu, setShowWalletMenu] = useState(false);
+  const [addressCopied, setAddressCopied] = useState(false);
   const [showProof, setShowProof] = useState(false);
   const [duelNotFound, setDuelNotFound] = useState(false);
   const [chosenStance, setChosenStance] = useState<number | undefined>();
@@ -233,6 +235,16 @@ export default function App() {
     if (busy) setBusySince(Math.floor(Date.now() / 1000));
   }, [busy]);
 
+  // Escape closes the wallet menu, same as tapping outside it.
+  useEffect(() => {
+    if (!showWalletMenu) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowWalletMenu(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [showWalletMenu]);
+
   /** Set the duel ID and mirror it into ?duel=<id> so refresh/share keep it. */
   const setDuelIdUrl = useCallback((id: string) => {
     setDuelId(id);
@@ -254,6 +266,53 @@ export default function App() {
       setNotice('Wallet connected on BSC Testnet (97). Your cUSDCMock balance stays hidden until you peek.');
     } catch (e) {
       setError(errMsg(e));
+    }
+  }
+
+  /** Wallet menu: copy the full connected address. */
+  async function copyAddress() {
+    if (!account) return;
+    try {
+      await navigator.clipboard.writeText(account);
+    } catch {
+      // In-app wallet browsers may block the async clipboard; fall back.
+      const ta = document.createElement('textarea');
+      ta.value = account;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    }
+    setAddressCopied(true);
+    window.setTimeout(() => setAddressCopied(false), 2000);
+  }
+
+  /** Disconnect: revoke the app's account permission where the wallet
+   *  supports it, then always clear local state — header back to Connect,
+   *  balance back to ••••. A wallet that ignores revoke must not trap
+   *  the user in a connected-looking session. */
+  async function disconnect() {
+    setShowWalletMenu(false);
+    try {
+      const provider = injectedProvider();
+      if (provider) {
+        await withTimeout(
+          provider.request({
+            method: 'wallet_revokePermissions',
+            params: [{ eth_accounts: {} }],
+          }) as Promise<unknown>,
+          5_000,
+          'wallet disconnect',
+        ).catch(() => undefined);
+      }
+    } finally {
+      setAccount(undefined);
+      setBalance(undefined);
+      setChosenStance(undefined);
+      setError('');
+      setNotice('Wallet disconnected. Your balance is hidden again — connect to enter the tavern.');
     }
   }
 
@@ -764,13 +823,62 @@ export default function App() {
             </button>
           </span>
           {account ? (
-            <span className="pill wallet-pill" title={`Connected: ${account}`} aria-label={`Wallet connected: ${short(account)}`}>
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h12A2.5 2.5 0 0 1 20 7.5v9A2.5 2.5 0 0 1 17.5 19h-12A2.5 2.5 0 0 1 3 16.5Z" />
-                <path d="M3 9h13.5A2.5 2.5 0 0 1 19 11.5v1A2.5 2.5 0 0 1 16.5 15H3" />
-                <circle cx="16" cy="13.25" r="0.6" fill="currentColor" />
-              </svg>
-              <span className="wallet-address">{short(account)}</span>
+            <span className="wallet-menu-wrap">
+              <button
+                type="button"
+                className="pill wallet-pill"
+                title={`Connected: ${account}`}
+                aria-label={`Wallet connected: ${short(account)}. Open wallet menu`}
+                aria-haspopup="menu"
+                aria-expanded={showWalletMenu}
+                onClick={() => setShowWalletMenu((v) => !v)}
+              >
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h12A2.5 2.5 0 0 1 20 7.5v9A2.5 2.5 0 0 1 17.5 19h-12A2.5 2.5 0 0 1 3 16.5Z" />
+                  <path d="M3 9h13.5A2.5 2.5 0 0 1 19 11.5v1A2.5 2.5 0 0 1 16.5 15H3" />
+                  <circle cx="16" cy="13.25" r="0.6" fill="currentColor" />
+                </svg>
+                <span className="wallet-address">{short(account)}</span>
+              </button>
+              {showWalletMenu && (
+                <>
+                  <button
+                    type="button"
+                    className="wallet-menu-backdrop"
+                    aria-label="Close wallet menu"
+                    onClick={() => setShowWalletMenu(false)}
+                  />
+                  <div className="wallet-menu" role="menu" aria-label="Wallet">
+                    <div className="wallet-menu-head">
+                      <span className="wallet-menu-dot" aria-hidden="true" />
+                      <div>
+                        <strong>Connected</strong>
+                        <small>BSC Testnet · Chain 97</small>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="wallet-menu-address"
+                      title="Copy address"
+                      onClick={copyAddress}
+                    >
+                      <span>{account}</span>
+                      <b>{addressCopied ? 'Copied ✓' : 'Copy'}</b>
+                    </button>
+                    <a
+                      className="wallet-menu-link"
+                      href={`${EXPLORER}/address/${account}`}
+                      target="_blank"
+                      rel="noreferrer"
+                    >
+                      View on BscScan ↗
+                    </a>
+                    <button type="button" className="wallet-menu-disconnect" onClick={disconnect}>
+                      Disconnect
+                    </button>
+                  </div>
+                </>
+              )}
             </span>
           ) : (
             <button
