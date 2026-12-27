@@ -56,6 +56,34 @@ const errMsg = (e: unknown) => {
   return m.length > 220 ? `${m.slice(0, 220)}…` : m;
 };
 
+type TxError = { message: string; hash?: string };
+
+/** Raw viem/wallet errors never reach the screen: a labelled one-liner,
+ *  hash kept aside for a short BscScan link (the raw timeout dump with a
+ *  full hash overflowed the arena on OKX mobile, 28 Dec 2026). */
+const describeTxError = (e: unknown): TxError => {
+  const raw = e instanceof Error ? e.message : String(e);
+  const hash = raw.match(/0x[0-9a-fA-F]{64}/)?.[0];
+  if (/timed out while waiting for transaction/i.test(raw))
+    return {
+      hash,
+      message:
+        '[network] Transaction sent, but confirmation timed out. It may still land — check BscScan before retrying, so you do not pay twice.',
+    };
+  if (/rejected|denied/i.test(raw))
+    return { message: '[wallet] Signature rejected in wallet. Nothing was sent.' };
+  if (/reverted/i.test(raw))
+    return { hash, message: '[on-chain] Transaction reverted. No stake moved.' };
+  if (/insufficient funds/i.test(raw))
+    return {
+      message:
+        '[wallet] Not enough tBNB for gas on BSC Testnet (97). Top up from the faucet and try again.',
+    };
+  const first = raw.split('\n')[0].replace(/\s*Version: viem@[\d.]+/i, '').trim();
+  const labelled = first.startsWith('[') ? first : `[network] ${first}`;
+  return { hash, message: labelled.length > 200 ? `${labelled.slice(0, 200)}…` : labelled };
+};
+
 export default function App() {
   const [account, setAccount] = useState<Address | undefined>();
   const [balance, setBalance] = useState<bigint | undefined>(); // undefined = hidden ••••
@@ -74,7 +102,8 @@ export default function App() {
   const [peekError, setPeekError] = useState('');
   const [stage, setStage] = useState<Stage>('idle');
   const [stageSecs, setStageSecs] = useState(0);
-  const [error, setError] = useState('');
+  const [txError, setTxError] = useState<TxError | undefined>();
+  const txRetry = useRef<(() => void) | undefined>(undefined);
   const [notice, setNotice] = useState('');
   const [txs, setTxs] = useState<TxLog[]>(() => {
     try {
@@ -186,6 +215,22 @@ export default function App() {
     });
   }, [duelId]);
 
+  /** Show a tx failure as the elegant labelled popup with Try Again —
+   *  never the raw viem dump. A confirmation timeout retries by
+   *  re-reading chain state, not by resending a tx that may have landed. */
+  const failTx = useCallback(
+    (e: unknown, retry?: () => void) => {
+      const described = describeTxError(e);
+      txRetry.current = described.message.includes('confirmation timed out')
+        ? () => {
+            refreshDuel().catch(() => undefined);
+          }
+        : retry;
+      setTxError(described);
+    },
+    [refreshDuel],
+  );
+
   useEffect(() => {
     if (!duelId) return;
     const t = window.setInterval(() => refreshDuel().catch(() => undefined), 8000);
@@ -255,7 +300,7 @@ export default function App() {
   }, []);
 
   async function connect() {
-    setError('');
+    setTxError(undefined);
     try {
       const provider = injectedProvider();
       if (!provider) throw new Error('No injected wallet found. Install MetaMask or Rabby, then reload.');
@@ -265,7 +310,7 @@ export default function App() {
       setBalance(undefined); // never carry a peeked balance across accounts
       setNotice('Wallet connected on BSC Testnet (97). Your cUSDCMock balance stays hidden until you peek.');
     } catch (e) {
-      setError(errMsg(e));
+      failTx(e, () => void connect());
     }
   }
 
@@ -311,7 +356,7 @@ export default function App() {
       setAccount(undefined);
       setBalance(undefined);
       setChosenStance(undefined);
-      setError('');
+      setTxError(undefined);
       setNotice('Wallet disconnected. Your balance is hidden again — connect to enter the tavern.');
     }
   }
@@ -322,7 +367,7 @@ export default function App() {
     if (!account) return connect();
     if (balance !== undefined) return setBalance(undefined);
     setBalanceBusy(true);
-    setError('');
+    setTxError(undefined);
     setPeekError('');
     // Every stage announces itself and has a timeout: a wallet or relayer
     // that never answers must surface a labelled error, never a silent
@@ -443,7 +488,7 @@ export default function App() {
   async function faucet() {
     if (!account) return connect();
     setBusy('faucet');
-    setError('');
+    setTxError(undefined);
     try {
       const wallet = makeWalletClient(account);
       const send = async (label: string, p: Promise<Hex>) => {
@@ -469,7 +514,7 @@ export default function App() {
       setBalance(undefined);
       setNotice('10 cUSDCMock wrapped into your confidential balance. Peek with the eye — BscScan only sees ciphertext.');
     } catch (e) {
-      setError(errMsg(e));
+      failTx(e, () => void faucet());
     } finally {
       setBusy('');
     }
@@ -507,8 +552,19 @@ export default function App() {
 
   async function createDuel() {
     if (!account) return connect();
+    // One live duel at a time: a second Create tap while waiting for an
+    // opponent or mid-duel must not fire another stake pull.
+    if (
+      duel &&
+      duel.phase < 4 &&
+      (duel.playerA.toLowerCase() === account.toLowerCase() ||
+        duel.playerB.toLowerCase() === account.toLowerCase())
+    ) {
+      setNotice(`Duel #${duelId} is still running — finish it before creating another.`);
+      return;
+    }
     setBusy('create');
-    setError('');
+    setTxError(undefined);
     try {
       const wallet = makeWalletClient(account);
       await ensureOperator(wallet);
@@ -537,7 +593,7 @@ export default function App() {
       await refreshDuel(id);
       setNotice(`Duel #${id} created. Share the link (?duel=${id}) with your opponent — your stake is sealed and your balance is hidden again.`);
     } catch (e) {
-      setError(errMsg(e));
+      failTx(e, () => void createDuel());
     } finally {
       endStage();
       setBusy('');
@@ -546,9 +602,9 @@ export default function App() {
 
   async function joinDuel() {
     if (!account) return connect();
-    if (!/^\d+$/.test(duelId.trim())) return setError('Enter a duel ID first.');
+    if (!/^\d+$/.test(duelId.trim())) return setNotice('Enter a duel ID first.');
     setBusy('join');
-    setError('');
+    setTxError(undefined);
     try {
       const wallet = makeWalletClient(account);
       await ensureOperator(wallet);
@@ -570,7 +626,7 @@ export default function App() {
       await refreshDuel();
       setNotice('Joined. Three rounds, stances encrypted, no peeking — your balance is hidden again.');
     } catch (e) {
-      setError(errMsg(e));
+      failTx(e, () => void joinDuel());
     } finally {
       endStage();
       setBusy('');
@@ -582,7 +638,7 @@ export default function App() {
     playPickSound(value);
     setChosenStance(value);
     setBusy('stance');
-    setError('');
+    setTxError(undefined);
     try {
       const wallet = makeWalletClient(account);
       const fhevm = await getFhevm();
@@ -606,7 +662,7 @@ export default function App() {
       await refreshDuel();
       setNotice('Stance sealed on-chain. Nobody can counter what nobody can read.');
     } catch (e) {
-      setError(errMsg(e));
+      failTx(e, () => void submitStance(value));
     } finally {
       endStage();
       setBusy('');
@@ -617,7 +673,7 @@ export default function App() {
   async function sealAndFinalize() {
     if (!account || !duel) return;
     setBusy('finalize');
-    setError('');
+    setTxError(undefined);
     try {
       const wallet = makeWalletClient(account);
       if (duel.phase === 2) {
@@ -660,7 +716,7 @@ export default function App() {
       setBalance(undefined);
       await refreshDuel();
     } catch (e) {
-      setError(errMsg(e));
+      failTx(e, () => void sealAndFinalize());
     } finally {
       setBusy('');
     }
@@ -672,7 +728,7 @@ export default function App() {
     if (!account) return connect();
     if (!duel) return;
     setBusy(kind);
-    setError('');
+    setTxError(undefined);
     try {
       const wallet = makeWalletClient(account);
       const hash = await wallet.writeContract({ address: DUEL_ADDRESS, abi: duelAbi, functionName: kind, args: [BigInt(duelId)] });
@@ -691,7 +747,7 @@ export default function App() {
           : 'Duel refunded. Your stake returned encrypted to your cUSDCMock balance.',
       );
     } catch (e) {
-      setError(errMsg(e));
+      failTx(e, () => void exitDuel(kind));
     } finally {
       setBusy('');
     }
@@ -701,6 +757,9 @@ export default function App() {
   const isB = !!account && !!duel && account.toLowerCase() === duel.playerB.toLowerCase();
   const mySubmitted = duel ? (isA ? duel.submittedA : isB ? duel.submittedB : false) : false;
   const finished = duel?.phase === 4;
+  // Create locks while my duel is Open/Active/sealing; frees again once
+  // Finalized or Refunded. Spectating someone else's duel never locks it.
+  const myDuelLive = (isA || isB) && !!duel && duel.phase < 4;
   const iWon = finished && ((isA && duel!.finalResult === 1) || (isB && duel!.finalResult === 2));
   const draw = finished && duel!.finalResult === 0;
   const iLost = finished && (isA || isB) && !draw && !iWon;
@@ -905,8 +964,7 @@ export default function App() {
         <p className="sub">BNB Chain <span>•</span> Zama FHEVM</p>
       </section>
 
-      {error && <div className="banner error">{error}</div>}
-      {notice && !error && <div className="banner notice">{notice}</div>}
+      {notice && <div className="banner notice">{notice}</div>}
 
       <main className="grid" id="arena">
         <aside className="card how-card">
@@ -1085,8 +1143,20 @@ export default function App() {
           )}
 
           <div className="actions">
-            <button type="button" className="btn-gold" disabled={!!busy} onClick={createDuel}>
-              {busy === 'create' ? 'Creating…' : 'CREATE DUEL +'}
+            <button
+              type="button"
+              className="btn-gold"
+              disabled={!!busy || myDuelLive}
+              title={myDuelLive ? 'Finish your current duel first' : undefined}
+              onClick={createDuel}
+            >
+              {busy === 'create'
+                ? 'Creating…'
+                : myDuelLive
+                  ? duel!.phase === 0
+                    ? `WAITING FOR OPPONENT · DUEL #${duelId}`
+                    : `DUEL #${duelId} IN PROGRESS`
+                  : 'CREATE DUEL +'}
             </button>
             <div className="join-box">
               <input value={duelId} onChange={(e) => setDuelIdUrl(e.target.value.replace(/[^0-9]/g, ''))} placeholder="Duel ID" inputMode="numeric" />
@@ -1096,7 +1166,7 @@ export default function App() {
                 disabled={!!busy}
                 onClick={() => {
                   setDuelIdUrl(duelId.trim());
-                  refreshDuel().catch((e) => setError(errMsg(e)));
+                  refreshDuel().catch((e) => failTx(e, () => void refreshDuel().catch(() => undefined)));
                 }}
               >
                 Load
@@ -1264,6 +1334,41 @@ export default function App() {
                 Try Again
               </button>
               <button type="button" className="btn-ghost" onClick={() => setPeekError('')}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {txError && !activeProcessing && (
+        <div className="processing-backdrop processing-error-backdrop" role="alertdialog" aria-label="Transaction failed">
+          <div className="processing-card processing-error">
+            <div className="veil-spinner veil-error">
+              <img src="/logo-veil-duel.png" alt="" width={52} height={52} />
+            </div>
+            <h3>Transaction failed</h3>
+            <p className="processing-error-msg">{txError.message}</p>
+            {txError.hash && (
+              <p className="processing-error-hash">
+                <a href={`${EXPLORER}/tx/${txError.hash}`} target="_blank" rel="noreferrer">
+                  {short(txError.hash)} ↗ BscScan
+                </a>
+              </p>
+            )}
+            <div className="processing-actions">
+              <button
+                type="button"
+                className="btn-gold"
+                onClick={() => {
+                  const retry = txRetry.current;
+                  setTxError(undefined);
+                  retry?.();
+                }}
+              >
+                Try Again
+              </button>
+              <button type="button" className="btn-ghost" onClick={() => setTxError(undefined)}>
                 Close
               </button>
             </div>
