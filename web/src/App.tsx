@@ -94,6 +94,7 @@ export default function App() {
   });
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
   const [duel, setDuel] = useState<Duel | undefined>();
+  const [duelLoadedId, setDuelLoadedId] = useState<string | undefined>();
   const [busy, setBusy] = useState<string>('');
   const [busySince, setBusySince] = useState(0);
   const [processing, setProcessing] = useState<
@@ -186,6 +187,7 @@ export default function App() {
     })) as bigint;
     if (BigInt(id) >= count) {
       setDuel(undefined);
+      setDuelLoadedId(undefined);
       setDuelNotFound(true);
       return;
     }
@@ -197,10 +199,12 @@ export default function App() {
     })) as unknown as [Address, Address, bigint, bigint, bigint, number, number, boolean, boolean, number];
     if (r[0] === '0x0000000000000000000000000000000000000000') {
       setDuel(undefined);
+      setDuelLoadedId(undefined);
       setDuelNotFound(true);
       return;
     }
     setDuelNotFound(false);
+    setDuelLoadedId(id);
     setDuel({
       playerA: r[0],
       playerB: r[1],
@@ -602,10 +606,53 @@ export default function App() {
 
   async function joinDuel() {
     if (!account) return connect();
-    if (!/^\d+$/.test(duelId.trim())) return setNotice('Enter a duel ID first.');
+    const id = duelId.trim();
+    if (!/^\d+$/.test(id)) return setNotice('Enter a duel ID first.');
     setBusy('join');
     setTxError(undefined);
     try {
+      // Fresh chain check before any stake pull: you can never join your
+      // own duel or a duel you are already in, whatever the button state
+      // or a stale screen says. Join is only for someone else's Open duel.
+      const count = (await publicClient.readContract({
+        address: DUEL_ADDRESS,
+        abi: duelAbi,
+        functionName: 'duelCount',
+      })) as bigint;
+      if (BigInt(id) >= count) {
+        setDuel(undefined);
+        setDuelLoadedId(undefined);
+        setDuelNotFound(true);
+        setNotice(`Duel #${id} not found — check the ID and try again.`);
+        return;
+      }
+      const r = (await publicClient.readContract({
+        address: DUEL_ADDRESS,
+        abi: duelAbi,
+        functionName: 'getDuel',
+        args: [BigInt(id)],
+      })) as unknown as [Address, Address, bigint, bigint, bigint, number, number, boolean, boolean, number];
+      const phase = Number(r[5]);
+      const me = account.toLowerCase();
+      if (r[0].toLowerCase() === me || r[1].toLowerCase() === me) {
+        await refreshDuel(id);
+        setNotice(
+          phase === 0 && r[0].toLowerCase() === me
+            ? `Duel #${id} is your duel, waiting for an opponent — you cannot join your own duel. Share the link (?duel=${id}) instead.`
+            : `You are already in duel #${id} — no need to join again.`,
+        );
+        return;
+      }
+      if (phase !== 0) {
+        await refreshDuel(id);
+        setNotice(`Duel #${id} is not open for joining anymore.`);
+        return;
+      }
+      if (Number(r[3]) <= Math.floor(Date.now() / 1000)) {
+        await refreshDuel(id);
+        setNotice(`The join deadline for duel #${id} has passed — it can only be refunded now.`);
+        return;
+      }
       const wallet = makeWalletClient(account);
       await ensureOperator(wallet);
       startStage('encrypting');
@@ -615,15 +662,15 @@ export default function App() {
         address: DUEL_ADDRESS,
         abi: duelAbi,
         functionName: 'joinDuel',
-        args: [BigInt(duelId), enc.encryptedValue as Hex, enc.inputProof as Hex],
+        args: [BigInt(id), enc.encryptedValue as Hex, enc.inputProof as Hex],
       });
       const receipt = await publicClient.waitForTransactionReceipt({ hash });
       if (receipt.status !== 'success') throw new Error(`joinDuel reverted: ${hash}`);
-      logTx('Join duel (sealed stake pull)', hash, duelId);
+      logTx('Join duel (sealed stake pull)', hash, id);
       setBalance(undefined); // stake locked — hide the now-stale peeked balance
-      setDuelIdUrl(duelId.trim());
+      setDuelIdUrl(id);
       startStage('sealed');
-      await refreshDuel();
+      await refreshDuel(id);
       setNotice('Joined. Three rounds, stances encrypted, no peeking — your balance is hidden again.');
     } catch (e) {
       failTx(e, () => void joinDuel());
@@ -799,6 +846,24 @@ export default function App() {
 
   const joinSecsLeft = duel ? Number(duel.joinDeadline) - now : 0;
   const roundSecsLeft = duel ? Number(duel.roundDeadline) - now : 0;
+  // Join is only for someone else's Open duel that I have not entered.
+  // My own waiting duel (or any duel I am already in) locks the button
+  // with a status label — clicking Join on your own duel only errors.
+  const duelMatchesInput = !!duel && duelLoadedId === duelId.trim();
+  const inThisDuel = duelMatchesInput && (isA || isB);
+  const joinOpenForMe = duelMatchesInput && duel!.phase === 0 && !inThisDuel && joinSecsLeft > 0;
+  const joinLabel =
+    busy === 'join'
+      ? 'Joining…'
+      : inThisDuel
+        ? isA && duel!.phase === 0
+          ? 'YOUR DUEL · WAITING FOR OPPONENT'
+          : 'YOU ARE IN THIS DUEL'
+        : duelMatchesInput && duel!.phase === 0 && joinSecsLeft <= 0
+          ? 'JOIN DEADLINE PASSED'
+          : duelMatchesInput && duel!.phase !== 0
+            ? 'DUEL NOT OPEN'
+            : 'JOIN DUEL →';
   const fmtLeft = (s: number) => (s <= 0 ? 'passed' : s >= 3600 ? `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m left` : s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s left` : `${s}s left`);
 
   const closeOnboard = () => {
@@ -1171,8 +1236,20 @@ export default function App() {
               >
                 Load
               </button>
-              <button type="button" className="btn-ghost" disabled={!!busy} onClick={joinDuel}>
-                {busy === 'join' ? 'Joining…' : 'JOIN DUEL →'}
+              <button
+                type="button"
+                className="btn-ghost join-btn"
+                disabled={!!busy || !joinOpenForMe}
+                title={
+                  inThisDuel
+                    ? 'This is your duel — share the link with your opponent instead'
+                    : joinOpenForMe
+                      ? undefined
+                      : 'Load an open duel from another player first'
+                }
+                onClick={joinDuel}
+              >
+                {joinLabel}
               </button>
             </div>
           </div>
