@@ -20,6 +20,7 @@ import {
   short,
   tokenAbi,
   usdcAbi,
+  withTimeout,
 } from './lib/chain';
 
 const ONBOARD_KEY = 'veil_duel_onboarded_v1';
@@ -65,6 +66,11 @@ export default function App() {
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000));
   const [duel, setDuel] = useState<Duel | undefined>();
   const [busy, setBusy] = useState<string>('');
+  const [busySince, setBusySince] = useState(0);
+  const [processing, setProcessing] = useState<
+    { title: string; steps: string[]; step: number; startedAt: number } | undefined
+  >();
+  const [peekError, setPeekError] = useState('');
   const [stage, setStage] = useState<Stage>('idle');
   const [stageSecs, setStageSecs] = useState(0);
   const [error, setError] = useState('');
@@ -214,12 +220,17 @@ export default function App() {
     };
   }, [showProof, duelId, duelNotFound]);
 
-  // Tick once a second while a deadline matters (join / round timeout buttons).
+  // Tick once a second while a deadline matters or processing popup shows.
   useEffect(() => {
-    if (!duel || (duel.phase !== 0 && duel.phase !== 1)) return;
+    if (!processing && !busy && (!duel || (duel.phase !== 0 && duel.phase !== 1))) return;
+    setNow(Math.floor(Date.now() / 1000));
     const t = window.setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000);
     return () => window.clearInterval(t);
-  }, [duel]);
+  }, [duel, processing, busy]);
+
+  useEffect(() => {
+    if (busy) setBusySince(Math.floor(Date.now() / 1000));
+  }, [busy]);
 
   /** Set the duel ID and mirror it into ?duel=<id> so refresh/share keep it. */
   const setDuelIdUrl = useCallback((id: string) => {
@@ -247,10 +258,22 @@ export default function App() {
 
   /** Eye button: userDecrypt own cUSDCMock balance with a signed permit. */
   async function peekBalance() {
+    if (balanceBusy) return;
     if (!account) return connect();
     if (balance !== undefined) return setBalance(undefined);
     setBalanceBusy(true);
     setError('');
+    setPeekError('');
+    // Every stage announces itself and has a timeout: a wallet or relayer
+    // that never answers must surface a labelled error, never a silent
+    // spinner (the OKX in-app browser froze exactly like that).
+    setNotice('Preparing balance peek…');
+    setProcessing({
+      title: 'Peeking balance',
+      steps: ['Preparing permit', 'Waiting for signature in your wallet', 'Decrypting balance'],
+      step: 0,
+      startedAt: Math.floor(Date.now() / 1000),
+    });
     try {
       // The permit is EIP-712 with domain chainId 97 and signerAddress =
       // account. If the wallet switched chain or account after connect,
@@ -260,37 +283,72 @@ export default function App() {
       await ensureBscTestnet();
       const provider = injectedProvider();
       if (!provider) throw new Error('No injected wallet found. Install MetaMask or Rabby, then reload.');
-      const accounts = (await provider.request({ method: 'eth_requestAccounts' })) as Address[];
+      // eth_accounts first: re-requesting accounts on every peek can hang
+      // silently in in-app wallet browsers even when already connected.
+      let accounts = (await withTimeout(
+        provider.request({ method: 'eth_accounts' }) as Promise<Address[]>,
+        10_000,
+        '[signer] wallet account check',
+      ).catch(() => [] as Address[])) as Address[];
+      if (!accounts[0]) {
+        accounts = (await withTimeout(
+          provider.request({ method: 'eth_requestAccounts' }) as Promise<Address[]>,
+          30_000,
+          '[signer] wallet account request',
+        )) as Address[];
+      }
       const signer = accounts[0];
-      if (!signer) throw new Error('No account returned by wallet.');
+      if (!signer) throw new Error('[signer] No account returned by wallet.');
       if (signer.toLowerCase() !== account.toLowerCase()) setAccount(signer);
-      const handle = (await publicClient.readContract({
-        address: C_USDC_MOCK,
-        abi: tokenAbi,
-        functionName: 'confidentialBalanceOf',
-        args: [signer],
-      })) as Hex;
+      const handle = (await withTimeout(
+        publicClient.readContract({
+          address: C_USDC_MOCK,
+          abi: tokenAbi,
+          functionName: 'confidentialBalanceOf',
+          args: [signer],
+        }),
+        15_000,
+        '[KMS/relayer communication] balance handle read',
+      )) as Hex;
       if (/^0x0+$/.test(handle)) {
         setBalance(0n);
+        setNotice('No confidential balance yet — use the + faucet, then peek again.');
         return;
       }
-      const fhevm = await getFhevm();
-      const transportKeyPair = await fhevm.generateTransportKeyPair();
-      const signedPermit = await fhevm.signDecryptionPermit({
-        contractAddresses: [C_USDC_MOCK],
-        startTimestamp: Math.floor(Date.now() / 1000),
-        durationSeconds: 86400, // permit duration must be whole days
-        signerAddress: signer,
-        signer: makeWalletClient(signer),
-        transportKeyPair,
-      });
-      const clear = await fhevm.decryptValue({
-        encryptedValue: handle,
-        contractAddress: C_USDC_MOCK,
-        transportKeyPair,
-        signedPermit,
-      });
+      const fhevm = await withTimeout(getFhevm(), 30_000, '[KMS/relayer communication] FHE client init');
+      const transportKeyPair = await withTimeout(
+        fhevm.generateTransportKeyPair(),
+        30_000,
+        '[KMS/relayer communication] transport key generation',
+      );
+      setNotice('Waiting for wallet signature — approve the permit in your wallet…');
+      setProcessing((p) => (p ? { ...p, step: 1 } : p));
+      const signedPermit = await withTimeout(
+        fhevm.signDecryptionPermit({
+          contractAddresses: [C_USDC_MOCK],
+          startTimestamp: Math.floor(Date.now() / 1000),
+          durationSeconds: 86400, // permit duration must be whole days
+          signerAddress: signer,
+          signer: makeWalletClient(signer),
+          transportKeyPair,
+        }),
+        90_000,
+        '[signer] permit signature',
+      );
+      setNotice('Permit signed. Asking the KMS to decrypt your balance…');
+      setProcessing((p) => (p ? { ...p, step: 2 } : p));
+      const clear = await withTimeout(
+        fhevm.decryptValue({
+          encryptedValue: handle,
+          contractAddress: C_USDC_MOCK,
+          transportKeyPair,
+          signedPermit,
+        }),
+        60_000,
+        '[KMS/relayer communication] userDecrypt',
+      );
       setBalance(BigInt(clear.value as bigint));
+      setNotice('Balance revealed locally in your browser only. On-chain it stays ciphertext.');
     } catch (e) {
       // Name the failing stage honestly: signer/signature errors happen in
       // the wallet before any KMS call; only relayer/network failures are
@@ -299,21 +357,27 @@ export default function App() {
       // signerAddress (e.g. account switched in the wallet).
       const m = e instanceof Error ? e.message : String(e);
       const code = (e as { code?: number })?.code;
-      if (code === 4001 || /user rejected|user denied/i.test(m)) {
-        setError('Balance peek failed [signer]: signature rejected in wallet. The KMS was never contacted.');
+      setNotice('');
+      // Labelled stage message in the popup error state — never a raw dump.
+      if (/^\[(signer|signature|KMS)/.test(m)) {
+        setPeekError(m);
+      } else if (code === 4001 || /user rejected|user denied/i.test(m)) {
+        setPeekError('[signer] Signature rejected in wallet. The KMS was never contacted.');
       } else if (/not in the list of kms signers|UnknownSigner/i.test(m)) {
-        setError(
-          'Balance peek failed [signature]: permit signature does not match the active wallet account. Reconnect the wallet, stay on BSC Testnet (97), and peek again. This is not a KMS communication error.',
+        setPeekError(
+          '[signature] Permit signature does not match the active wallet account. Reconnect the wallet, stay on BSC Testnet (97), and try again. This is not a KMS communication error.',
         );
       } else if (/chainId|chain.*mismatch|switch.*chain/i.test(m)) {
-        setError('Balance peek failed [signer]: wallet is not on BSC Testnet (97). Switch chain and peek again.');
+        setPeekError('[signer] Wallet is not on BSC Testnet (97). Switch chain and try again.');
       } else if (/fetch|network|relayer|timeout|HTTP|Failed to fetch/i.test(m)) {
-        setError(`Balance peek failed [KMS/relayer communication]: ${errMsg(e)}`);
+        setPeekError('[KMS/relayer communication] The relayer did not answer cleanly. Check your connection and try again.');
       } else {
-        setError(`Balance peek failed: ${errMsg(e)}`);
+        // First line only, capped: no raw technical dump in front of judges.
+        setPeekError(m.split('\n')[0].slice(0, 180));
       }
     } finally {
       setBalanceBusy(false);
+      setProcessing(undefined); // closes on reveal and on labelled error alike
     }
   }
 
@@ -629,6 +693,29 @@ export default function App() {
     setShowOnboard(false);
   };
 
+  // Processing popup: detailed stages for the balance peek, a labelled
+  // waiting card for other wallet/tx flows. Closes itself when work ends.
+  const BUSY_LABELS: Record<string, { title: string; step: string }> = {
+    faucet: { title: 'Faucet', step: 'Waiting for wallet — mint, approve, wrap' },
+    create: { title: 'Creating duel', step: 'Encrypting stake and waiting for wallet' },
+    join: { title: 'Joining duel', step: 'Encrypting stake and waiting for wallet' },
+    stance: { title: 'Sealing stance', step: 'Encrypting stance and waiting for wallet' },
+    finalize: { title: 'Revealing result', step: 'Sealing, public-decrypting, finalizing' },
+    cancelDuel: { title: 'Cancelling duel', step: 'Waiting for wallet' },
+    claimJoinTimeout: { title: 'Claiming timeout', step: 'Waiting for wallet' },
+    claimStanceTimeout: { title: 'Claiming timeout', step: 'Waiting for wallet' },
+  };
+  const activeProcessing =
+    processing ??
+    (busy
+      ? {
+          title: BUSY_LABELS[busy]?.title ?? 'Processing',
+          steps: [BUSY_LABELS[busy]?.step ?? 'Waiting for wallet'],
+          step: 0,
+          startedAt: busySince || now,
+        }
+      : undefined);
+
   return (
     <div className="page">
       <header className="topbar">
@@ -658,9 +745,10 @@ export default function App() {
               aria-label={balance === undefined ? 'Peek your own cUSDCMock balance' : 'Hide your cUSDCMock balance'}
               onClick={peekBalance}
               disabled={balanceBusy}
+              aria-busy={balanceBusy}
             >
               {balanceBusy ? (
-                '…'
+                <span className="eye-spinner" aria-hidden="true" />
               ) : (
                 <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12Z" />
@@ -1032,6 +1120,53 @@ export default function App() {
         <span>BNB Chain Privacy Hackathon • Zama Track</span>
         <span className="motto">Big dreams, small balance, heavy creativity. Humble in words, serious in code.</span>
       </footer>
+
+      {activeProcessing && (
+        <div className="processing-backdrop" role="status" aria-live="polite">
+          <div className="processing-card">
+            <div className="veil-spinner">
+              <img src="/logo-veil-duel.png" alt="" width={52} height={52} />
+            </div>
+            <h3>{activeProcessing.title}</h3>
+            <ol className="processing-steps">
+              {activeProcessing.steps.map((s, i) => (
+                <li key={s} className={i < activeProcessing.step ? 'done' : i === activeProcessing.step ? 'active' : ''}>
+                  <span className="processing-dot" aria-hidden="true" />
+                  {s}
+                </li>
+              ))}
+            </ol>
+            <p className="processing-elapsed">{Math.max(0, now - activeProcessing.startedAt)}s</p>
+          </div>
+        </div>
+      )}
+
+      {peekError && !activeProcessing && (
+        <div className="processing-backdrop processing-error-backdrop" role="alertdialog" aria-label="Balance peek failed">
+          <div className="processing-card processing-error">
+            <div className="veil-spinner veil-error">
+              <img src="/logo-veil-duel.png" alt="" width={52} height={52} />
+            </div>
+            <h3>Balance peek failed</h3>
+            <p className="processing-error-msg">{peekError}</p>
+            <div className="processing-actions">
+              <button
+                type="button"
+                className="btn-gold"
+                onClick={() => {
+                  setPeekError('');
+                  void peekBalance();
+                }}
+              >
+                Try Again
+              </button>
+              <button type="button" className="btn-ghost" onClick={() => setPeekError('')}>
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {showOnboard && (
         <div className="modal-backdrop" onClick={closeOnboard}>

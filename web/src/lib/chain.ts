@@ -247,24 +247,55 @@ export function makeWalletClient(account: Address): DuelWalletClient {
   return createWalletClient({ account, chain: bscTestnet, transport: custom(provider) });
 }
 
+/** Reject with a labelled error instead of hanging silently forever. */
+export function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promise<T> {
+  return Promise.race([
+    p,
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error(`${label} timed out after ${Math.round(ms / 1000)}s with no response.`)), ms),
+    ),
+  ]);
+}
+
 export async function ensureBscTestnet(): Promise<void> {
   const provider = injectedProvider();
   if (!provider) throw new Error('No injected wallet found. Install MetaMask or Rabby, then reload.');
+  // Already on BSC testnet: do not ask the wallet to switch again. Some
+  // in-app wallet browsers (OKX) silently hang on a redundant
+  // wallet_switchEthereumChain, which froze the balance peek with no
+  // prompt and no error.
+  const chainId = (await withTimeout(
+    provider.request({ method: 'eth_chainId' }) as Promise<string>,
+    10_000,
+    '[signer] wallet chain check',
+  ).catch(() => undefined)) as string | undefined;
+  if (chainId?.toLowerCase() === '0x61') return;
   try {
-    await provider.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: '0x61' }] });
-  } catch {
-    await provider.request({
-      method: 'wallet_addEthereumChain',
-      params: [
-        {
-          chainId: '0x61',
-          chainName: 'BNB Smart Chain Testnet',
-          nativeCurrency: { name: 'tBNB', symbol: 'tBNB', decimals: 18 },
-          rpcUrls: [BSC_RPC],
-          blockExplorerUrls: [EXPLORER],
-        },
-      ],
-    });
+    await withTimeout(
+      provider.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: '0x61' }] }) as Promise<unknown>,
+      30_000,
+      '[signer] wallet chain switch',
+    );
+  } catch (e) {
+    // Only a missing-chain error (4902) should fall through to add-chain;
+    // a user rejection or timeout must surface, not trigger another prompt.
+    if ((e as { code?: number })?.code !== 4902) throw e;
+    await withTimeout(
+      provider.request({
+        method: 'wallet_addEthereumChain',
+        params: [
+          {
+            chainId: '0x61',
+            chainName: 'BNB Smart Chain Testnet',
+            nativeCurrency: { name: 'tBNB', symbol: 'tBNB', decimals: 18 },
+            rpcUrls: [BSC_RPC],
+            blockExplorerUrls: [EXPLORER],
+          },
+        ],
+      }) as Promise<unknown>,
+      30_000,
+      '[signer] wallet add chain',
+    );
   }
 }
 
@@ -287,6 +318,10 @@ export function getFhevm(): Promise<FhevmClient> {
         options: { keyVerification: { chain: fhevmSepolia, client: sepoliaClient } },
       });
     })();
+    // A failed init must not poison every later attempt.
+    fhevmPromise.catch(() => {
+      fhevmPromise = undefined;
+    });
   }
   return fhevmPromise;
 }
