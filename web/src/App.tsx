@@ -1,0 +1,665 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { Address, Hex } from 'viem';
+import {
+  C_USDC_MOCK,
+  DUEL_ADDRESS,
+  EXPLORER,
+  FAUCET_AMOUNT,
+  PROOF_TXS,
+  STAKE,
+  USDC_MOCK,
+  duelAbi,
+  type DuelWalletClient,
+  ensureBscTestnet,
+  fmtCusd,
+  getFhevm,
+  injectedProvider,
+  makeWalletClient,
+  publicClient,
+  short,
+  tokenAbi,
+  usdcAbi,
+} from './lib/chain';
+
+const ONBOARD_KEY = 'veil_duel_onboarded_v1';
+const PHASES = ['Open', 'Active', 'Awaiting seal', 'Sealed', 'Finalized', 'Refunded'] as const;
+// Contract stances: 0 Rock, 1 Paper, 2 Scissors.
+// Strike(0) beats Feint(2), Guard(1) beats Strike(0), Feint(2) beats Guard(1).
+const STANCES = [
+  { value: 0, name: 'Strike', beats: 'beats Feint', glyph: '⚔' },
+  { value: 1, name: 'Guard', beats: 'beats Strike', glyph: '⛨' },
+  { value: 2, name: 'Feint', beats: 'beats Guard', glyph: '✦' },
+] as const;
+
+type Duel = {
+  playerA: Address;
+  playerB: Address;
+  stakeAmount: bigint;
+  joinDeadline: bigint;
+  roundDeadline: bigint;
+  phase: number;
+  currentRound: number;
+  submittedA: boolean;
+  submittedB: boolean;
+  finalResult: number;
+};
+
+type TxLog = { label: string; hash: string };
+type Stage = 'idle' | 'encrypting' | 'submitting' | 'sealed';
+
+const errMsg = (e: unknown) => {
+  const m = e instanceof Error ? e.message : String(e);
+  return m.length > 220 ? `${m.slice(0, 220)}…` : m;
+};
+
+export default function App() {
+  const [account, setAccount] = useState<Address | undefined>();
+  const [balance, setBalance] = useState<bigint | undefined>(); // undefined = hidden ••••
+  const [balanceBusy, setBalanceBusy] = useState(false);
+  const [duelId, setDuelId] = useState<string>('');
+  const [duel, setDuel] = useState<Duel | undefined>();
+  const [busy, setBusy] = useState<string>('');
+  const [stage, setStage] = useState<Stage>('idle');
+  const [stageSecs, setStageSecs] = useState(0);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [txs, setTxs] = useState<TxLog[]>(() => {
+    try {
+      return JSON.parse(localStorage.getItem('veil_duel_txs') ?? '[]') as TxLog[];
+    } catch {
+      return [];
+    }
+  });
+  const [showProof, setShowProof] = useState(false);
+  const [showOnboard, setShowOnboard] = useState(
+    () => !localStorage.getItem(ONBOARD_KEY) && !new URLSearchParams(location.search).has('enter'),
+  );
+  const stageTimer = useRef<number | undefined>(undefined);
+
+  const logTx = useCallback((label: string, hash: string) => {
+    setTxs((prev) => {
+      const next = [{ label, hash }, ...prev].slice(0, 12);
+      localStorage.setItem('veil_duel_txs', JSON.stringify(next));
+      return next;
+    });
+  }, []);
+
+  const startStage = (s: Stage) => {
+    setStage(s);
+    setStageSecs(0);
+    window.clearInterval(stageTimer.current);
+    stageTimer.current = window.setInterval(() => setStageSecs((v) => v + 1), 1000);
+  };
+  const endStage = () => {
+    window.clearInterval(stageTimer.current);
+    setStage('idle');
+  };
+
+  const refreshDuel = useCallback(async (idStr?: string) => {
+    const id = (idStr ?? duelId).trim();
+    if (!/^\d+$/.test(id)) return;
+    const r = (await publicClient.readContract({
+      address: DUEL_ADDRESS,
+      abi: duelAbi,
+      functionName: 'getDuel',
+      args: [BigInt(id)],
+    })) as unknown as [Address, Address, bigint, bigint, bigint, number, number, boolean, boolean, number];
+    setDuel({
+      playerA: r[0],
+      playerB: r[1],
+      stakeAmount: r[2],
+      joinDeadline: r[3],
+      roundDeadline: r[4],
+      phase: Number(r[5]),
+      currentRound: Number(r[6]),
+      submittedA: r[7],
+      submittedB: r[8],
+      finalResult: Number(r[9]),
+    });
+  }, [duelId]);
+
+  useEffect(() => {
+    if (!duelId) return;
+    const t = window.setInterval(() => refreshDuel().catch(() => undefined), 8000);
+    return () => window.clearInterval(t);
+  }, [duelId, refreshDuel]);
+
+  async function connect() {
+    setError('');
+    try {
+      const provider = injectedProvider();
+      if (!provider) throw new Error('No injected wallet found. Install MetaMask or Rabby, then reload.');
+      const accounts = (await provider.request({ method: 'eth_requestAccounts' })) as Address[];
+      await ensureBscTestnet();
+      setAccount(accounts[0]);
+      setNotice('Wallet connected on BSC Testnet (97). Your cUSDCMock balance stays hidden until you peek.');
+    } catch (e) {
+      setError(errMsg(e));
+    }
+  }
+
+  /** Eye button: userDecrypt own cUSDCMock balance with a signed permit. */
+  async function peekBalance() {
+    if (!account) return connect();
+    if (balance !== undefined) return setBalance(undefined);
+    setBalanceBusy(true);
+    setError('');
+    try {
+      const handle = (await publicClient.readContract({
+        address: C_USDC_MOCK,
+        abi: tokenAbi,
+        functionName: 'confidentialBalanceOf',
+        args: [account],
+      })) as Hex;
+      if (/^0x0+$/.test(handle)) {
+        setBalance(0n);
+        return;
+      }
+      const fhevm = await getFhevm();
+      const transportKeyPair = await fhevm.generateTransportKeyPair();
+      const signedPermit = await fhevm.signDecryptionPermit({
+        contractAddresses: [C_USDC_MOCK],
+        startTimestamp: Math.floor(Date.now() / 1000),
+        durationSeconds: 86400, // permit duration must be whole days
+        signerAddress: account,
+        signer: makeWalletClient(account),
+        transportKeyPair,
+      });
+      const clear = await fhevm.decryptValue({
+        encryptedValue: handle,
+        contractAddress: C_USDC_MOCK,
+        transportKeyPair,
+        signedPermit,
+      });
+      setBalance(BigInt(clear.value as bigint));
+    } catch (e) {
+      setError(`Balance peek failed: ${errMsg(e)}`);
+    } finally {
+      setBalanceBusy(false);
+    }
+  }
+
+  /** Faucet: mint USDCMock -> approve -> wrap into confidential cUSDCMock. */
+  async function faucet() {
+    if (!account) return connect();
+    setBusy('faucet');
+    setError('');
+    try {
+      const wallet = makeWalletClient(account);
+      const send = async (label: string, p: Promise<Hex>) => {
+        const hash = await p;
+        const receipt = await publicClient.waitForTransactionReceipt({ hash });
+        if (receipt.status !== 'success') throw new Error(`${label} reverted: ${hash}`);
+        logTx(label, hash);
+      };
+      await send('Faucet mint USDCMock', wallet.writeContract({ address: USDC_MOCK, abi: usdcAbi, functionName: 'mint', args: [account, FAUCET_AMOUNT] }));
+      await send('Faucet approve wrapper', wallet.writeContract({ address: USDC_MOCK, abi: usdcAbi, functionName: 'approve', args: [C_USDC_MOCK, FAUCET_AMOUNT] }));
+      await send('Faucet wrap to cUSDCMock', wallet.writeContract({ address: C_USDC_MOCK, abi: tokenAbi, functionName: 'wrap', args: [account, FAUCET_AMOUNT] }));
+      setBalance(undefined);
+      setNotice('10 cUSDCMock wrapped into your confidential balance. Peek with the eye — BscScan only sees ciphertext.');
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      setBusy('');
+    }
+  }
+
+  async function ensureOperator(wallet: DuelWalletClient) {
+    const isOp = (await publicClient.readContract({
+      address: C_USDC_MOCK,
+      abi: tokenAbi,
+      functionName: 'isOperator',
+      args: [account!, DUEL_ADDRESS],
+    })) as boolean;
+    if (!isOp) {
+      const until = Math.floor(Date.now() / 1000) + 3600; // short 1h window
+      const hash = await wallet.writeContract({
+        address: C_USDC_MOCK,
+        abi: tokenAbi,
+        functionName: 'setOperator',
+        args: [DUEL_ADDRESS, until],
+      });
+      await publicClient.waitForTransactionReceipt({ hash });
+      logTx('setOperator (1h window)', hash);
+    }
+  }
+
+  /** Stake input is bound to (token, duel): the token sees the duel as msg.sender. */
+  async function encryptStake() {
+    const fhevm = await getFhevm();
+    return fhevm.encryptValue({
+      value: { type: 'euint64', value: STAKE },
+      contractAddress: C_USDC_MOCK,
+      userAddress: DUEL_ADDRESS,
+    });
+  }
+
+  async function createDuel() {
+    if (!account) return connect();
+    setBusy('create');
+    setError('');
+    try {
+      const wallet = makeWalletClient(account);
+      await ensureOperator(wallet);
+      startStage('encrypting');
+      const enc = await encryptStake();
+      startStage('submitting');
+      const hash = await wallet.writeContract({
+        address: DUEL_ADDRESS,
+        abi: duelAbi,
+        functionName: 'createDuel',
+        args: [STAKE, enc.encryptedValue as Hex, enc.inputProof as Hex, 3600n, 3600n],
+      });
+      const receipt = await publicClient.waitForTransactionReceipt({ hash });
+      if (receipt.status !== 'success') throw new Error(`createDuel reverted: ${hash}`);
+      logTx('Create duel (sealed stake pull)', hash);
+      const count = (await publicClient.readContract({ address: DUEL_ADDRESS, abi: duelAbi, functionName: 'duelCount' })) as bigint;
+      const id = String(count - 1n);
+      setDuelId(id);
+      startStage('sealed');
+      await refreshDuel(id);
+      setNotice(`Duel #${id} created. Share the ID with your opponent — your stake is sealed.`);
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      endStage();
+      setBusy('');
+    }
+  }
+
+  async function joinDuel() {
+    if (!account) return connect();
+    if (!/^\d+$/.test(duelId.trim())) return setError('Enter a duel ID first.');
+    setBusy('join');
+    setError('');
+    try {
+      const wallet = makeWalletClient(account);
+      await ensureOperator(wallet);
+      startStage('encrypting');
+      const enc = await encryptStake();
+      startStage('submitting');
+      const hash = await wallet.writeContract({
+        address: DUEL_ADDRESS,
+        abi: duelAbi,
+        functionName: 'joinDuel',
+        args: [BigInt(duelId), enc.encryptedValue as Hex, enc.inputProof as Hex],
+      });
+      const receipt = await publicClient.waitForTransactionReceipt({ hash });
+      if (receipt.status !== 'success') throw new Error(`joinDuel reverted: ${hash}`);
+      logTx('Join duel (sealed stake pull)', hash);
+      startStage('sealed');
+      await refreshDuel();
+      setNotice('Joined. Three rounds, stances encrypted, no peeking.');
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      endStage();
+      setBusy('');
+    }
+  }
+
+  async function submitStance(value: number) {
+    if (!account || !duel) return;
+    setBusy('stance');
+    setError('');
+    try {
+      const wallet = makeWalletClient(account);
+      const fhevm = await getFhevm();
+      startStage('encrypting');
+      const enc = await fhevm.encryptValue({
+        value: { type: 'euint8', value },
+        contractAddress: DUEL_ADDRESS,
+        userAddress: account,
+      });
+      startStage('submitting');
+      const hash = await wallet.writeContract({
+        address: DUEL_ADDRESS,
+        abi: duelAbi,
+        functionName: 'submitStance',
+        args: [BigInt(duelId), enc.encryptedValue as Hex, enc.inputProof as Hex],
+      });
+      const receipt = await publicClient.waitForTransactionReceipt({ hash });
+      if (receipt.status !== 'success') throw new Error(`submitStance reverted: ${hash}`);
+      logTx(`Submit stance round ${duel.currentRound + 1} (ciphertext)`, hash);
+      startStage('sealed');
+      await refreshDuel();
+      setNotice('Stance sealed on-chain. Nobody can counter what nobody can read.');
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      endStage();
+      setBusy('');
+    }
+  }
+
+  /** Seal -> publicDecrypt via relayer -> finalize with checkSignatures. */
+  async function sealAndFinalize() {
+    if (!account || !duel) return;
+    setBusy('finalize');
+    setError('');
+    try {
+      const wallet = makeWalletClient(account);
+      if (duel.phase === 2) {
+        const hash = await wallet.writeContract({ address: DUEL_ADDRESS, abi: duelAbi, functionName: 'sealResult', args: [BigInt(duelId)] });
+        const receipt = await publicClient.waitForTransactionReceipt({ hash });
+        if (receipt.status !== 'success') throw new Error(`sealResult reverted: ${hash}`);
+        logTx('Seal result (makePubliclyDecryptable)', hash);
+        await refreshDuel();
+      }
+      const fhevm = await getFhevm();
+      const handle = (await publicClient.readContract({
+        address: DUEL_ADDRESS,
+        abi: duelAbi,
+        functionName: 'resultHandle',
+        args: [BigInt(duelId)],
+      })) as Hex;
+      setNotice('Asking the relayer to publicly decrypt the result handle…');
+      let clear: number | undefined;
+      let proof: Hex | undefined;
+      for (let attempt = 1; attempt <= 10; attempt++) {
+        try {
+          const res = await fhevm.decryptPublicValuesWithSignatures({ encryptedValues: [handle] });
+          clear = Number(res.clearValues[0].value as bigint);
+          proof = res.checkSignaturesArgs.decryptionProof as Hex;
+          break;
+        } catch (e) {
+          if (attempt === 10) throw e;
+          await new Promise((r) => setTimeout(r, 12000));
+        }
+      }
+      const hash = await wallet.writeContract({
+        address: DUEL_ADDRESS,
+        abi: duelAbi,
+        functionName: 'finalizeDuel',
+        args: [BigInt(duelId), clear!, proof!],
+      });
+      const receipt = await publicClient.waitForTransactionReceipt({ hash });
+      if (receipt.status !== 'success') throw new Error(`finalizeDuel reverted: ${hash}`);
+      logTx('Finalize (FHE.checkSignatures + payout)', hash);
+      setBalance(undefined);
+      await refreshDuel();
+    } catch (e) {
+      setError(errMsg(e));
+    } finally {
+      setBusy('');
+    }
+  }
+
+  const isA = !!account && !!duel && account.toLowerCase() === duel.playerA.toLowerCase();
+  const isB = !!account && !!duel && account.toLowerCase() === duel.playerB.toLowerCase();
+  const mySubmitted = duel ? (isA ? duel.submittedA : isB ? duel.submittedB : false) : false;
+  const finished = duel?.phase === 4;
+  const iWon = finished && ((isA && duel!.finalResult === 1) || (isB && duel!.finalResult === 2));
+  const draw = finished && duel!.finalResult === 0;
+
+  const closeOnboard = () => {
+    localStorage.setItem(ONBOARD_KEY, '1');
+    setShowOnboard(false);
+  };
+
+  return (
+    <div className="page">
+      <header className="topbar">
+        <div className="brand">
+          <span className="brand-mark">◆</span>
+          <div>
+            <strong>VEIL DUEL</strong>
+            <small>CONFIDENTIAL DUEL</small>
+          </div>
+        </div>
+        <nav className="topnav">
+          <button type="button" onClick={() => setShowOnboard(true)}>How It Works</button>
+          <a href="#arena">Duels</a>
+          <a href="https://github.com/Beny25/veil-duel" target="_blank" rel="noreferrer">Docs</a>
+        </nav>
+        <div className="top-actions">
+          <span className="pill">⬢ BSC Testnet <b>97</b></span>
+          <button type="button" className="icon-btn" title="How it works" onClick={() => setShowOnboard(true)}>?</button>
+          <span className="pill balance-pill">
+            <span className="coin">C</span> cUSDCMock{' '}
+            <b>{balance === undefined ? '••••' : fmtCusd(balance)}</b>
+            <button type="button" className="eye" title="Peek your own balance (userDecrypt permit)" onClick={peekBalance} disabled={balanceBusy}>
+              {balanceBusy ? '…' : balance === undefined ? '👁' : '🙈'}
+            </button>
+            <button type="button" className="plus" title="Faucet: mint + wrap 10 cUSDCMock" onClick={faucet} disabled={busy === 'faucet'}>
+              {busy === 'faucet' ? '…' : '+'}
+            </button>
+          </span>
+          {account ? (
+            <span className="pill wallet-pill">{short(account)}</span>
+          ) : (
+            <button type="button" className="btn-gold small" onClick={connect}>Connect Wallet</button>
+          )}
+        </div>
+      </header>
+
+      <section className="hero">
+        <h1>VEIL DUEL</h1>
+        <p className="tagline">Confidential stakes. One reveal.</p>
+        <p className="sub">BNB Chain <span>•</span> Zama FHEVM</p>
+      </section>
+
+      {error && <div className="banner error">{error}</div>}
+      {notice && !error && <div className="banner notice">{notice}</div>}
+
+      <main className="grid" id="arena">
+        <aside className="card">
+          <h2>HOW IT WORKS</h2>
+          <p className="muted center">3-Round Fog-of-War Duel with Zama FHE</p>
+          <div className="step">
+            <h3>1. SEALED STAKES</h3>
+            <p>Deposit cUSDCMock (ERC-7984). Stakes are encrypted on BNB Chain Testnet via Zama FHE. Opponents cannot peek at your funds.</p>
+            <span className="chip">🔒 euint64 Locked • Ciphertext</span>
+          </div>
+          <div className="step">
+            <h3>2. 3-ROUND FOG-OF-WAR</h3>
+            <p>Secretly select your stance per round. Moves are encrypted locally before submission. No commit-reveal delay, no AFK griefing.</p>
+            <span className="chip">🔒 euint8 Moves Encrypted</span>
+          </div>
+          <div className="step">
+            <h3>3. SINGLE FINALIZATION</h3>
+            <p>Matches resolve homomorphically on-chain. Only the final result is decrypted via publicDecrypt. Stances, score, and payout stay encrypted.</p>
+            <span className="chip">🔒 1x Final Decryption • Anti-Replay</span>
+          </div>
+          <button type="button" className="verified-pill" onClick={() => setShowProof(true)}>
+            ⛨ Verified on-chain • FHE.checkSignatures
+          </button>
+        </aside>
+
+        <section className="card arena">
+          <span className="chip center-chip">🔒 ENCRYPTED DUEL{duelId ? ` #${duelId}` : ''}</span>
+          <div className="versus">
+            <div className="fighter">
+              <div className="avatar">♟</div>
+              <strong>{isB ? 'OPPONENT' : 'YOU'}</strong>
+              <small>{duel ? short(duel.playerA) : account ? short(account) : 'Connect wallet'}</small>
+              <div className="stake-box">🔒 Stake <b>••••</b> cUSDCMock<span className="chip">Encrypted</span></div>
+            </div>
+            <div className="vs">VS</div>
+            <div className="fighter">
+              <div className="avatar">♟</div>
+              <strong>{isB ? 'YOU' : 'OPPONENT'}</strong>
+              <small>{duel && duel.playerB !== '0x0000000000000000000000000000000000000000' ? short(duel.playerB) : 'Searching…'}</small>
+              <div className="stake-box">🔒 Stake <b>••••</b> cUSDCMock<span className="chip">Encrypted</span></div>
+            </div>
+          </div>
+
+          <div className="rounds">
+            {[0, 1, 2].map((r) => {
+              const done = !!duel && (duel.phase > 1 || duel.currentRound > r);
+              const current = !!duel && duel.phase === 1 && duel.currentRound === r;
+              return (
+                <div key={r} className={`round ${current ? 'current' : ''} ${done ? 'done' : ''}`}>
+                  <span>{done ? '⛨' : '🔒'}</span>
+                  <strong>ROUND {r + 1}</strong>
+                  <small>{done ? 'Sealed' : current ? 'Your move' : 'Locked'}</small>
+                </div>
+              );
+            })}
+          </div>
+          <p className="muted center">
+            {duel
+              ? `Phase: ${PHASES[duel.phase]}${duel.phase === 1 ? ` • Round ${duel.currentRound + 1}/3 • A ${duel.submittedA ? 'sealed' : 'thinking'} • B ${duel.submittedB ? 'sealed' : 'thinking'}` : ''}`
+              : 'Moves encrypted • Results revealed only at finalization'}
+          </p>
+
+          {stage !== 'idle' && (
+            <div className="progress">
+              {(['encrypting', 'submitting', 'sealed'] as Stage[]).map((s, i) => {
+                const order = ['encrypting', 'submitting', 'sealed'];
+                const active = order.indexOf(stage) >= i;
+                return (
+                  <span key={s} className={active ? 'on' : ''}>
+                    {s === 'encrypting' ? 'Encrypting locally' : s === 'submitting' ? 'Submitting ciphertext' : 'Sealed on-chain'}
+                    {stage === s && s !== 'sealed' ? ` (${stageSecs}s)` : ''}
+                  </span>
+                );
+              })}
+              <small>Encryption via the Zama relayer can take 20–40s. Honest waiting, no fake spinner.</small>
+            </div>
+          )}
+
+          {finished ? (
+            <div className="result">
+              <p className="result-kicker">— RESULT UNSEALED —</p>
+              <h2 className="result-title">{draw ? 'DRAW' : iWon ? 'YOU WIN' : isA || isB ? 'YOU LOSE' : duel!.finalResult === 1 ? 'PLAYER A WINS' : 'PLAYER B WINS'}</h2>
+              <p className="muted">Your sealed stance prevailed. Stances remain sealed forever.</p>
+              <div className="payout-box">
+                <span>🔒 Encrypted Payout</span>
+                <b>••••••••</b>
+                <small>HIDDEN BY FHE — peek with the eye above</small>
+              </div>
+              <button type="button" className="verified-pill" onClick={() => setShowProof(true)}>
+                ⛨ Verified on-chain • FHE.checkSignatures
+              </button>
+              <p className="claim-note">Payout stays encrypted in your cUSDCMock balance</p>
+            </div>
+          ) : duel && duel.phase === 1 && (isA || isB) && !mySubmitted ? (
+            <div className="stances">
+              {STANCES.map((s) => (
+                <button key={s.value} type="button" className="stance" disabled={busy === 'stance'} onClick={() => submitStance(s.value)}>
+                  <span className="glyph">{s.glyph}</span>
+                  <strong>{s.name.toUpperCase()}</strong>
+                  <small>{s.beats} • FHE encrypted euint8</small>
+                </button>
+              ))}
+            </div>
+          ) : duel && (duel.phase === 2 || duel.phase === 3) ? (
+            <button type="button" className="btn-gold wide" disabled={busy === 'finalize'} onClick={sealAndFinalize}>
+              {busy === 'finalize' ? 'Sealing → publicDecrypt → finalizing…' : duel.phase === 2 ? 'SEAL & REVEAL RESULT' : 'PUBLIC-DECRYPT & FINALIZE'}
+            </button>
+          ) : null}
+
+          <div className="actions">
+            <button type="button" className="btn-gold" disabled={!!busy} onClick={createDuel}>
+              {busy === 'create' ? 'Creating…' : 'CREATE DUEL +'}
+            </button>
+            <div className="join-box">
+              <input value={duelId} onChange={(e) => setDuelId(e.target.value.replace(/[^0-9]/g, ''))} placeholder="Duel ID" inputMode="numeric" />
+              <button type="button" className="btn-ghost" disabled={!!busy} onClick={() => refreshDuel().catch((e) => setError(errMsg(e)))}>
+                Load
+              </button>
+              <button type="button" className="btn-ghost" disabled={!!busy} onClick={joinDuel}>
+                {busy === 'join' ? 'Joining…' : 'JOIN DUEL →'}
+              </button>
+            </div>
+          </div>
+          <p className="muted center small">Stake tier: 1 cUSDCMock each • Operator window: 1 hour • Testnet only, no real funds</p>
+        </section>
+
+        <aside className="card">
+          <h2>PRIVACY STATUS</h2>
+          {[
+            ['👁', 'Stance', 'Hidden'],
+            ['▥', 'Score', 'Hidden'],
+            ['◎', 'Payout', 'Hidden'],
+            ['⛨', 'Result', finished ? 'Revealed once' : 'Sealed'],
+          ].map(([icon, label, value]) => (
+            <div className="privacy-row" key={label}>
+              <span className="privacy-icon">{icon}</span>
+              <span>{label}</span>
+              <span className={`tag ${value === 'Sealed' || value === 'Revealed once' ? 'gold' : ''}`}>{value}</span>
+            </div>
+          ))}
+          <div className="tier-box">
+            <small>TIER 1</small>
+            <div>
+              <span className="coin">C</span>
+              <div>
+                <strong>cUSDCMock</strong>
+                <small>ERC-7984 • Confidential Token</small>
+              </div>
+              <b>••••</b>
+            </div>
+            <small>🔒 Encrypted via Zama FHE</small>
+          </div>
+          <h3 className="tx-title">YOUR TRANSACTIONS</h3>
+          {txs.length === 0 ? (
+            <p className="muted small">No transactions yet this browser. Faucet, create, and stance txs will appear here with BscScan links.</p>
+          ) : (
+            txs.map((t) => (
+              <a key={t.hash} className="tx-row" href={`${EXPLORER}/tx/${t.hash}`} target="_blank" rel="noreferrer">
+                <span>{t.label}</span>
+                <code>{short(t.hash)}</code>
+              </a>
+            ))
+          )}
+        </aside>
+      </main>
+
+      <footer>
+        <span>GitHub: <a href="https://github.com/Beny25/veil-duel" target="_blank" rel="noreferrer">Beny25/veil-duel</a></span>
+        <span>X: <a href="https://x.com/Alidepok1" target="_blank" rel="noreferrer">@Alidepok1</a></span>
+        <span>BNB Chain Privacy Hackathon • Zama Track</span>
+        <span className="motto">Big dreams, small balance, heavy creativity. Humble in words, serious in code.</span>
+      </footer>
+
+      {showOnboard && (
+        <div className="modal-backdrop" onClick={closeOnboard}>
+          <div className="modal onboard" onClick={(e) => e.stopPropagation()}>
+            <button type="button" className="skip" onClick={closeOnboard}>Skip</button>
+            <h2>HOW IT WORKS</h2>
+            <p className="muted center">3-Round Fog-of-War Duel with Zama FHE</p>
+            <div className="step">
+              <h3>01 · SEALED STAKES</h3>
+              <p>Stake cUSDCMock (ERC-7984) is pulled via operator and stays encrypted on BSC Testnet (97), while the FHE key check runs through Sepolia.</p>
+            </div>
+            <div className="step">
+              <h3>02 · 3-ROUND FOG-OF-WAR</h3>
+              <p>Pick Strike / Guard / Feint (euint8) each round. No two-step commit-reveal, so no AFK drama.</p>
+            </div>
+            <div className="step">
+              <h3>03 · SINGLE FINALIZATION</h3>
+              <p>All rounds are computed in FHE; the result opens once after round 3 via makePubliclyDecryptable → publicDecrypt → checkSignatures (anti-replay).</p>
+            </div>
+            <button type="button" className="btn-gold wide" onClick={closeOnboard}>ENTER TAVERN →</button>
+          </div>
+        </div>
+      )}
+
+      {showProof && (
+        <div className="modal-backdrop" onClick={() => setShowProof(false)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <button type="button" className="skip" onClick={() => setShowProof(false)}>Close</button>
+            <h2>VERIFIED ON-CHAIN</h2>
+            <p className="muted center">FHE.checkSignatures • BSC Testnet (97) • duel contract {short(DUEL_ADDRESS)}</p>
+            <p className="small">
+              Real proof from duel #1 (played end-to-end on testnet). Open any tx: stake and stance inputs are
+              ciphertext, and only the final result was ever publicly decrypted.
+            </p>
+            {PROOF_TXS.map((t) => (
+              <a key={t.hash} className="tx-row" href={`${EXPLORER}/tx/${t.hash}`} target="_blank" rel="noreferrer">
+                <span>{t.label}</span>
+                <code>{short(t.hash)}</code>
+              </a>
+            ))}
+            <a className="tx-row" href={`${EXPLORER}/address/${DUEL_ADDRESS}`} target="_blank" rel="noreferrer">
+              <span>Duel contract</span>
+              <code>{short(DUEL_ADDRESS)}</code>
+            </a>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

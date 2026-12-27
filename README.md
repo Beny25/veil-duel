@@ -82,6 +82,27 @@ The script deploys `SealedStakeDuel`, wraps cUSDCMock for two testnet
 accounts, plays three encrypted rounds, seals, decrypts via the Zama
 relayer, and finalizes on-chain.
 
+## Web demo (premium tavern UI)
+
+The demo frontend lives in [`web/`](web/) — Vite + React, deployable to
+Vercel as a static site (root directory `web`). Connect a BSC testnet
+wallet, faucet-wrap 10 cUSDCMock in one click, peek your own encrypted
+balance with the eye button (`userDecrypt` permit — BscScan only ever
+sees ciphertext), create or join a duel, submit encrypted stances with
+an honest Encrypting → Submitting → Sealed progress, then seal →
+`publicDecrypt` → finalize. The "Verified on-chain" pill opens BscScan
+proof for every step.
+
+```bash
+cd web
+npm install
+npm run build   # production build
+npm run dev     # local dev
+```
+
+> Live URL: pending Vercel deployment — the build is ready and verified
+> locally; this line will carry the public demo link once deployed.
+
 ## Docs
 
 - [`docs/DUEL-DESIGN.md`](docs/DUEL-DESIGN.md) — state machine, payout and
