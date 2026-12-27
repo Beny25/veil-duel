@@ -11,6 +11,7 @@ import {
   duelAbi,
   type DuelWalletClient,
   ensureBscTestnet,
+  fetchDuelProof,
   fmtCusd,
   getFhevm,
   injectedProvider,
@@ -75,6 +76,11 @@ export default function App() {
     }
   });
   const [showProof, setShowProof] = useState(false);
+  const [duelNotFound, setDuelNotFound] = useState(false);
+  const [chosenStance, setChosenStance] = useState<number | undefined>();
+  const [chainProof, setChainProof] = useState<{ id: string; txs: { label: string; hash: string }[] } | undefined>();
+  const [proofBusy, setProofBusy] = useState(false);
+  const [proofError, setProofError] = useState('');
   const [showOnboard, setShowOnboard] = useState(
     () => !localStorage.getItem(ONBOARD_KEY) && !new URLSearchParams(location.search).has('enter'),
   );
@@ -102,12 +108,30 @@ export default function App() {
   const refreshDuel = useCallback(async (idStr?: string) => {
     const id = (idStr ?? duelId).trim();
     if (!/^\d+$/.test(id)) return;
+    // ?duel=99 before that duel exists must say "not found", never render
+    // timeout buttons against an empty struct that would just revert.
+    const count = (await publicClient.readContract({
+      address: DUEL_ADDRESS,
+      abi: duelAbi,
+      functionName: 'duelCount',
+    })) as bigint;
+    if (BigInt(id) >= count) {
+      setDuel(undefined);
+      setDuelNotFound(true);
+      return;
+    }
     const r = (await publicClient.readContract({
       address: DUEL_ADDRESS,
       abi: duelAbi,
       functionName: 'getDuel',
       args: [BigInt(id)],
     })) as unknown as [Address, Address, bigint, bigint, bigint, number, number, boolean, boolean, number];
+    if (r[0] === '0x0000000000000000000000000000000000000000') {
+      setDuel(undefined);
+      setDuelNotFound(true);
+      return;
+    }
+    setDuelNotFound(false);
     setDuel({
       playerA: r[0],
       playerB: r[1],
@@ -128,11 +152,36 @@ export default function App() {
     return () => window.clearInterval(t);
   }, [duelId, refreshDuel]);
 
-  // Load the duel named in ?duel=<id> on first paint (shareable / refresh-safe).
+  // Load ?duel=<id> on first paint, and whenever a new ID is typed
+  // (debounced so typing "99" doesn't flash duel 9 first).
   useEffect(() => {
-    if (duelId) refreshDuel(duelId).catch(() => undefined);
+    if (!duelId) return;
+    const t = window.setTimeout(() => refreshDuel(duelId).catch(() => undefined), 600);
+    return () => window.clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [duelId]);
+
+  // Proof modal reads the opened duel's events from chain (every player's
+  // txs, keeper included), not just this browser's local history.
+  useEffect(() => {
+    if (!showProof || !/^\d+$/.test(duelId) || duelNotFound) return;
+    let cancelled = false;
+    setProofBusy(true);
+    setProofError('');
+    fetchDuelProof(BigInt(duelId))
+      .then((txs) => {
+        if (!cancelled) setChainProof({ id: duelId, txs });
+      })
+      .catch((e) => {
+        if (!cancelled) setProofError(errMsg(e));
+      })
+      .finally(() => {
+        if (!cancelled) setProofBusy(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [showProof, duelId, duelNotFound]);
 
   // Tick once a second while a deadline matters (join / round timeout buttons).
   useEffect(() => {
@@ -345,6 +394,7 @@ export default function App() {
 
   async function submitStance(value: number) {
     if (!account || !duel) return;
+    setChosenStance(value);
     setBusy('stance');
     setError('');
     try {
@@ -479,13 +529,16 @@ export default function App() {
           ? 'Player A takes the pot. Both stances remain sealed forever.'
           : 'Player B takes the pot. Both stances remain sealed forever.';
 
-  // Proof modal follows the duel played in this browser; duel #1 is only
-  // the labelled example before any local duel tx exists.
-  const localProofId = duelId && txs.some((t) => t.duelId === duelId)
-    ? duelId
-    : txs.find((t) => t.duelId)?.duelId;
-  const proofTxs = localProofId
-    ? txs.filter((t) => t.duelId === localProofId).slice().reverse()
+  // Proof modal follows the duel being opened, read from contract events
+  // on chain. Local browser txs for that duel that emit no duel event
+  // (e.g. setOperator) ride along as a supplement; duel #1 is only the
+  // labelled example when no duel is open.
+  const chainProofTxs = chainProof && chainProof.id === duelId ? chainProof.txs : undefined;
+  const localExtra = chainProofTxs
+    ? txs.filter((t) => t.duelId === duelId && !chainProofTxs.some((c) => c.hash === t.hash))
+    : [];
+  const proofTxs = chainProofTxs
+    ? [...chainProofTxs, ...localExtra.map((t) => ({ label: `${t.label} (this browser)`, hash: t.hash }))]
     : [...PROOF_TXS];
 
   const joinSecsLeft = duel ? Number(duel.joinDeadline) - now : 0;
@@ -518,7 +571,7 @@ export default function App() {
           <span className="pill balance-pill">
             <span className="coin" aria-hidden="true">C</span>
             <span className="balance-token">cUSDCMock</span>
-            <b>{balance === undefined ? '••••' : fmtCusd(balance)}</b>
+            <b key={balance === undefined ? 'hidden' : String(balance)} className="balance-value">{balance === undefined ? '••••' : fmtCusd(balance)}</b>
             <button
               type="button"
               className="eye"
@@ -618,9 +671,9 @@ export default function App() {
               <small>{duel ? short(duel.playerA) : account ? short(account) : 'Connect wallet'}</small>
               <div className="stake-box">🔒 Stake <b>••••</b> cUSDCMock<span className="chip">Encrypted</span></div>
             </div>
-            <div className="vs">VS</div>
+            <div className={`vs ${duel && duel.phase === 0 ? 'waiting' : ''}`}>VS</div>
             <div className="fighter">
-              <div className="avatar">♟</div>
+              <div className={`avatar ${duel && duel.phase === 0 ? 'waiting' : ''}`}>♟</div>
               <strong>{isB ? 'YOU' : 'OPPONENT'}</strong>
               <small>{duel && duel.playerB !== '0x0000000000000000000000000000000000000000' ? short(duel.playerB) : 'Searching…'}</small>
               <div className="stake-box">🔒 Stake <b>••••</b> cUSDCMock<span className="chip">Encrypted</span></div>
@@ -641,10 +694,19 @@ export default function App() {
             })}
           </div>
           <p className="muted center">
-            {duel
-              ? `Phase: ${PHASES[duel.phase]}${duel.phase === 1 ? ` • Round ${duel.currentRound + 1}/3 • A ${duel.submittedA ? 'sealed' : 'thinking'} • B ${duel.submittedB ? 'sealed' : 'thinking'}` : ''}`
-              : 'Moves encrypted • Results revealed only at finalization'}
+            {duelNotFound
+              ? `Duel #${duelId} has not been created yet.`
+              : duel
+                ? `Phase: ${PHASES[duel.phase]}${duel.phase === 1 ? ` • Round ${duel.currentRound + 1}/3 • A ${duel.submittedA ? 'sealed' : 'thinking'} • B ${duel.submittedB ? 'sealed' : 'thinking'}` : ''}`
+                : 'Moves encrypted • Results revealed only at finalization'}
           </p>
+
+          {duelNotFound && (
+            <div className="result not-found">
+              <p className="result-kicker">— DUEL NOT FOUND —</p>
+              <p className="muted">No duel #{duelId} on-chain yet. Create one below, or check the ID and try again.</p>
+            </div>
+          )}
 
           {stage !== 'idle' && (
             <div className="progress">
@@ -672,15 +734,20 @@ export default function App() {
                 <b>••••••••</b>
                 <small>HIDDEN BY FHE — peek with the eye above</small>
               </div>
-              <button type="button" className="verified-pill" onClick={() => setShowProof(true)}>
+              <button type="button" className="verified-pill sheen-once" onClick={() => setShowProof(true)}>
                 ⛨ Verified on-chain • FHE.checkSignatures
               </button>
               <p className="claim-note">Payout stays encrypted in your cUSDCMock balance</p>
             </div>
+          ) : duel && duel.phase === 1 && roundSecsLeft <= 0 ? (
+            <div className="deadline-passed">
+              <strong>DEADLINE PASSED</strong>
+              <p className="muted small">Round {duel.currentRound + 1} is closed — stance buttons are gone so nobody pays gas for a revert. Claim the stance timeout below to seal the result.</p>
+            </div>
           ) : duel && duel.phase === 1 && (isA || isB) && !mySubmitted ? (
             <div className="stances">
-              {STANCES.map((s) => (
-                <button key={s.value} type="button" className="stance" disabled={busy === 'stance'} onClick={() => submitStance(s.value)}>
+              {STANCES.map((s, i) => (
+                <button key={s.value} type="button" style={{ animationDelay: `${i * 90}ms` }} className={`stance ${chosenStance === s.value && busy === 'stance' ? 'chosen' : ''}`} disabled={busy === 'stance'} onClick={() => submitStance(s.value)}>
                   <span className="glyph">{s.glyph}</span>
                   <strong>{s.name.toUpperCase()}</strong>
                   <small>{s.beats} • FHE encrypted euint8</small>
@@ -729,7 +796,7 @@ export default function App() {
               {busy === 'create' ? 'Creating…' : 'CREATE DUEL +'}
             </button>
             <div className="join-box">
-              <input value={duelId} onChange={(e) => setDuelId(e.target.value.replace(/[^0-9]/g, ''))} placeholder="Duel ID" inputMode="numeric" />
+              <input value={duelId} onChange={(e) => setDuelIdUrl(e.target.value.replace(/[^0-9]/g, ''))} placeholder="Duel ID" inputMode="numeric" />
               <button
                 type="button"
                 className="btn-ghost"
@@ -826,9 +893,13 @@ export default function App() {
             <h2>VERIFIED ON-CHAIN</h2>
             <p className="muted center">FHE.checkSignatures • BSC Testnet (97) • duel contract {short(DUEL_ADDRESS)}</p>
             <p className="small">
-              {localProofId
-                ? `Proof from duel #${localProofId}, played in this browser. Open any tx: stake and stance inputs are ciphertext, and only the final result was ever publicly decrypted.`
-                : 'Example proof from duel #1 (played end-to-end on testnet). Play a duel here and this modal follows your duel instead. Open any tx: stake and stance inputs are ciphertext, and only the final result was ever publicly decrypted.'}
+              {chainProofTxs
+                ? `Proof for duel #${duelId}, read live from contract events on BSC Testnet — every player's txs, keeper included, whoever's browser opens it. Stake and stance inputs are ciphertext; only the final result was ever publicly decrypted.`
+                : proofBusy
+                  ? `Reading duel #${duelId} events from chain…`
+                  : proofError
+                    ? `Could not read duel #${duelId} events from the public RPC (${proofError}). Showing the labelled duel #1 example instead.`
+                    : 'Example proof from duel #1 (played end-to-end on testnet). Open a duel and this modal follows that duel instead. Open any tx: stake and stance inputs are ciphertext, and only the final result was ever publicly decrypted.'}
             </p>
             {proofTxs.map((t) => (
               <a key={t.hash} className="tx-row" href={`${EXPLORER}/tx/${t.hash}`} target="_blank" rel="noreferrer">

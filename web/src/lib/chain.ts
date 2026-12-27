@@ -45,7 +45,86 @@ export const duelAbi = parseAbi([
   'function resultHandle(uint256 id) view returns (bytes32)',
   'function duelCount() view returns (uint256)',
   'event DuelCreated(uint256 indexed id, address indexed playerA, uint64 stakeAmount, uint64 joinDeadline)',
+  'event DuelJoined(uint256 indexed id, address indexed playerB)',
+  'event StanceSubmitted(uint256 indexed id, uint8 round, address indexed player)',
+  'event RoundResolved(uint256 indexed id, uint8 round)',
+  'event ResultSealed(uint256 indexed id, bytes32 resultHandle)',
+  'event DuelFinalized(uint256 indexed id, uint8 result)',
+  'event DuelRefunded(uint256 indexed id)',
 ]);
+
+/** Block the duel contract was deployed at (deploy tx receipt). */
+export const DUEL_DEPLOY_BLOCK = 150_884_977n;
+/**
+ * Event-log RPC. Binance's public BSC testnet RPCs reject eth_getLogs
+ * ("limit exceeded" even for tiny ranges); publicnode serves it with a
+ * ~10k-block range cap, so proof queries chunk at 9k blocks.
+ */
+export const LOGS_RPC = 'https://bsc-testnet-rpc.publicnode.com';
+const logsClient = createPublicClient({ chain: bscTestnet, transport: http(LOGS_RPC) });
+
+export type ProofTx = { label: string; hash: string };
+
+/**
+ * Every tx that touched duel `id`, read live from contract events — so a
+ * judge opening ?duel=<id> in any browser sees the full proof, including
+ * the opponent's and the keeper's txs, not just this browser's history.
+ */
+export async function fetchDuelProof(id: bigint): Promise<ProofTx[]> {
+  const latest = await logsClient.getBlockNumber();
+  const CHUNK = 9_000n;
+  const ranges: [bigint, bigint][] = [];
+  for (let from = DUEL_DEPLOY_BLOCK; from <= latest; from += CHUNK) {
+    ranges.push([from, from + CHUNK - 1n > latest ? latest : from + CHUNK - 1n]);
+  }
+  const batches = await Promise.all(
+    ranges.map(([fromBlock, toBlock]) =>
+      logsClient.getContractEvents({ address: DUEL_ADDRESS, abi: duelAbi, args: { id }, fromBlock, toBlock }),
+    ),
+  );
+  type DuelLog = {
+    eventName: string;
+    args: Record<string, unknown>;
+    blockNumber: bigint;
+    logIndex: number;
+    transactionHash: string;
+  };
+  const logs = (batches.flat() as unknown as DuelLog[]).sort((a, b) =>
+    a.blockNumber === b.blockNumber ? a.logIndex - b.logIndex : a.blockNumber < b.blockNumber ? -1 : 1,
+  );
+
+  const labelFor = (log: DuelLog): string => {
+    const args = log.args as Record<string, unknown>;
+    switch (log.eventName) {
+      case 'DuelCreated':
+        return `Create duel by ${short(args.playerA as string)} (sealed stake pull)`;
+      case 'DuelJoined':
+        return `Join duel by ${short(args.playerB as string)} (sealed stake pull)`;
+      case 'StanceSubmitted':
+        return `Stance round ${Number(args.round) + 1} by ${short(args.player as string)} (ciphertext)`;
+      case 'RoundResolved':
+        return `Round ${Number(args.round) + 1} resolved (score stays encrypted)`;
+      case 'ResultSealed':
+        return 'Seal result (makePubliclyDecryptable)';
+      case 'DuelFinalized':
+        return `Finalize (FHE.checkSignatures + payout, result ${Number(args.result)})`;
+      case 'DuelRefunded':
+        return 'Duel refunded (stake returned encrypted)';
+      default:
+        return log.eventName;
+    }
+  };
+
+  // One row per tx; a stance that resolves its round emits two events in
+  // the same tx, so merge their labels instead of duplicating the hash.
+  const byHash = new Map<string, string[]>();
+  for (const log of logs) {
+    const labels = byHash.get(log.transactionHash) ?? [];
+    labels.push(labelFor(log));
+    byHash.set(log.transactionHash, labels);
+  }
+  return [...byHash.entries()].map(([hash, labels]) => ({ label: labels.join(' + '), hash }));
+}
 
 export const tokenAbi = parseAbi([
   'function confidentialBalanceOf(address account) view returns (bytes32)',
