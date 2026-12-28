@@ -1177,7 +1177,7 @@ export default function App() {
 
       <section className="hero">
         <h1>VEIL DUEL</h1>
-        <p className="tagline">Confidential stakes. One reveal.</p>
+        <p className="tagline">Confidential P2P stake settlement. One reveal.</p>
         <p className="sub">BNB Chain <span>•</span> Zama FHEVM</p>
       </section>
 
@@ -1186,10 +1186,10 @@ export default function App() {
       <main className="grid" id="arena">
         <aside className="card how-card">
           <h2>HOW IT WORKS</h2>
-          <p className="muted center">3-Round Fog-of-War Duel with Zama FHE</p>
+          <p className="muted center">Confidential stake settlement · 3 fog-of-war rounds · Zama FHE</p>
           <div className="step">
             <h3>1. SEALED STAKES</h3>
-            <p>Deposit cUSDCMock (ERC-7984). Stakes are encrypted on BNB Chain Testnet via Zama FHE. Opponents cannot peek at your funds.</p>
+            <p>Both parties lock equal cUSDCMock (ERC-7984) stakes. Transfers, balances, and payout stay encrypted on BNB Chain Testnet via Zama FHE — nobody can inspect what actually moved.</p>
             <span className="chip">🔒 euint64 Locked • Ciphertext</span>
           </div>
           <div className="step">
@@ -1698,10 +1698,10 @@ export default function App() {
           <div className="modal onboard" onClick={(e) => e.stopPropagation()}>
             <button type="button" className="skip" onClick={closeOnboard}>Skip</button>
             <h2>HOW IT WORKS</h2>
-            <p className="muted center">3-Round Fog-of-War Duel with Zama FHE</p>
+            <p className="muted center">Confidential stake settlement · 3 fog-of-war rounds · Zama FHE</p>
             <div className="step">
               <h3>01 · SEALED STAKES</h3>
-              <p>Stake cUSDCMock (ERC-7984) is pulled via operator and stays encrypted on BSC Testnet (97), while the FHE key check runs through Sepolia.</p>
+              <p>Confidential P2P stake settlement: both parties lock equal cUSDCMock (ERC-7984) stakes via operator. Transfers, balances, and payout stay encrypted on BSC Testnet (97); the FHE key check runs through Sepolia.</p>
             </div>
             <div className="step">
               <h3>02 · 3-ROUND FOG-OF-WAR</h3>

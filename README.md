@@ -1,18 +1,30 @@
 # Veil Duel
 
-**Confidential stakes, encrypted stances, one reveal.**
+**Confidential P2P stake settlement on BNB Chain.**
 
-*Encrypted 3-Round Stakes on BNB Chain* — a confidential onchain finance
-duel built with [Zama FHEVM](https://docs.zama.org) for the BNB Privacy
-Hackathon (Zama track).
+*Confidential stakes, encrypted stances, one reveal* — built with
+[Zama FHEVM](https://docs.zama.org) for the BNB Privacy Hackathon
+(Zama track: Confidential Onchain Finance).
 
-Two players walk into the tavern, stake the same public tier in a
-confidential ERC-7984 token, then play three full rounds of
-rock-paper-scissors with encrypted stances. Nobody — not the opponent,
-not an observer at the next table — can see the stakes that actually
-moved, the stances, the running score, or the payout. At the end, exactly
-one thing is revealed: who won. The tavern takes nothing; the veil keeps
-the rest.
+Veil Duel is a settlement primitive for two-party stakes. Two parties
+lock equal stakes in a confidential ERC-7984 token; the stakes that
+actually move, both balances, and the eventual payout are ciphertext
+on-chain. The outcome is resolved by three fog-of-war rounds of
+encrypted stances (`euint8`), computed homomorphically — the duel is
+the resolution mechanism, not a game bolted onto FHE. At the end,
+exactly one value is revealed: who won. Payouts settle confidentially
+to both parties (the loser receives an encrypted zero, so transaction
+shapes stay uniform), and the stances are never opened, even after
+settlement.
+
+Why this breaks if the data were public: visible stances can be
+counter-picked before the round closes, and visible balances/payouts
+let anyone inspect exactly how much each party staked and received.
+Confidentiality is not decoration here — it is what makes the
+settlement fair.
+
+Two players walk into the tavern, stake the same public tier, and let
+the veil keep the rest. The tavern takes nothing.
 
 ## How it works
 
@@ -52,7 +64,7 @@ owner cannot touch stakes or payouts.
 | Duel #1 create / join | `0x8a673fd49da61d91d7792a4aa744e25f5ebed8e633883997f6f7492a06554a24` / `0xdaa3e9a7cef5f232ed9c4403312d4ec79e0d6ae1697dbd2d547350dcac07c7e5` |
 | Duel #1 seal / finalize | `0xea32758d76e8a6ea8cd035fb24b78005b35abf4798ef0d5c42904c63c662dae0` / `0x3e2886d93213c979bb03fb5411ca525a61dc01d896684f42d2b5820afb731853` |
 
-Duels **#0 through #6** have already run end-to-end on BSC testnet with
+Duels **#0 through #11** (12 duels) have already run end-to-end on BSC testnet with
 real encrypted stakes, stances, and payouts — draws, wins, and losses
 alike. Local tests: **13/13 passing**. The contract source is verified
 on Sourcify with an **exact match** (creation + runtime), so judges can
@@ -62,6 +74,55 @@ audit exactly what is deployed.
 > testnet today is **cUSDCMock**, not cUSDT — no official cUSDT wrapper
 > exists there yet. The contract is token-agnostic (any ERC-7984 token via
 > constructor), and the demo is labelled cUSDCMock as-is.
+
+## Confidentiality matrix
+
+| Value | On-chain form | Who can decrypt |
+|---|---|---|
+| Stake transfer | ERC-7984 ciphertext | Nobody (contract computes on it) |
+| Token balance | ERC-7984 ciphertext | Owner only, via EIP-712 `userDecrypt` permit |
+| Effective stake locked | Ciphertext | Nobody |
+| Stance per round (`euint8`) | Ciphertext | Nobody — never revealed, even after settlement |
+| Running score | Ciphertext | Nobody |
+| Payout | ERC-7984 ciphertext | Nobody (lands in the encrypted balance) |
+| Final result (draw / A / B) | Ciphertext until seal | Public, once, via `publicDecrypt` + `FHE.checkSignatures` |
+| Stake tier, player addresses, timing | Public | Everyone — honest limit, see below |
+
+Honest limit: the stake **tier** is public and equal for both sides,
+so the nominal tier amount is known. What stays private is the actual
+transfer, each party's balance, the effective stake that landed, the
+stances, the score, and the payout. Equal encrypted stakes cannot be
+proven without revealing amounts, and a public tier prevents
+dust-stake griefing.
+
+## Threat model & mainnet readiness
+
+- **Metadata is public.** Addresses, duel timing, and the stake tier
+  are visible on-chain; only values and stances are encrypted. Veil
+  Duel does not claim anonymity.
+- **The keeper is a demo opponent, not part of the protocol.**
+  Settlement is permissionless: anyone can seal and finalize, and
+  cancel/timeout exits are in the contract. If the keeper stops, open
+  duels still resolve or refund by timeout — no funds depend on it.
+- **Owner is narrow.** The contract owner can only pause new duels and
+  transfer ownership; stakes and payouts are unreachable by the owner.
+- **Testnet token honesty.** The demo settles in cUSDCMock because no
+  official cUSDT wrapper exists on BSC testnet yet. The contract is
+  token-agnostic (any ERC-7984 via constructor).
+- **Before mainnet:** official confidential stablecoin, independent
+  audit, and selective disclosure so an auditor could verify total
+  payout without seeing stances (roadmap, not built).
+
+## Judge quickstart (60 seconds)
+
+1. Open https://veil-duel-wheat.vercel.app/ and connect a BSC testnet
+   (chain 97) wallet.
+2. Click **+ Get Tokens** — 10 cUSDCMock, wrapped confidentially.
+3. Peek your balance with the eye button (owner-only `userDecrypt`;
+   BscScan only ever sees ciphertext).
+4. Create a duel — the keeper auto-accepts within about a minute.
+5. Pick Strike / Guard / Feint for three rounds; the result popup
+   appears on its own. Open **Verified on-chain** for per-duel proof.
 
 ## Run it
 
