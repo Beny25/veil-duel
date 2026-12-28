@@ -34,6 +34,9 @@ const STANCES = [
   { value: 2, name: 'Feint', beats: 'beats Guard', glyph: '✦', audio: '/audio/pick-feint.mp3' },
 ] as const;
 const SOUND_KEY = 'veil_duel_sound';
+// Faucet onboarding panel: dismiss/success remembered for this browser
+// session only, so a fresh visit offers test tokens again.
+const FAUCET_PANEL_KEY = 'veil_duel_faucet_panel_v1';
 
 type Duel = {
   playerA: Address;
@@ -125,6 +128,14 @@ export default function App() {
     () => !localStorage.getItem(ONBOARD_KEY) && !new URLSearchParams(location.search).has('enter'),
   );
   const [soundOn, setSoundOn] = useState(() => localStorage.getItem(SOUND_KEY) !== '0');
+  // Visibility never depends on decrypting the balance: session flag only.
+  const [showFaucetPanel, setShowFaucetPanel] = useState(
+    () => sessionStorage.getItem(FAUCET_PANEL_KEY) !== 'hidden',
+  );
+  const hideFaucetPanel = () => {
+    sessionStorage.setItem(FAUCET_PANEL_KEY, 'hidden');
+    setShowFaucetPanel(false);
+  };
   const [resultPopupDismissedFor, setResultPopupDismissedFor] = useState<string | undefined>();
   const [finalizeError, setFinalizeError] = useState<TxError | undefined>();
   const [finalizeDismissedFor, setFinalizeDismissedFor] = useState<string | undefined>();
@@ -561,6 +572,9 @@ export default function App() {
         );
       }
       await send('Faucet wrap to cUSDCMock', wallet.writeContract({ address: C_USDC_MOCK, abi: tokenAbi, functionName: 'wrap', args: [account, FAUCET_AMOUNT] }));
+      // Whole flow landed incl. wrap: onboarding panel has done its job.
+      // A failed/cancelled step throws above and leaves the panel up.
+      hideFaucetPanel();
       setBalance(undefined);
       setNotice('10 cUSDCMock wrapped into your confidential balance. Peek with the eye — BscScan only sees ciphertext.');
     } catch (e) {
@@ -1194,6 +1208,31 @@ export default function App() {
         </aside>
 
         <section className="card arena">
+          {showFaucetPanel && (
+            <div className="faucet-panel">
+              <button
+                type="button"
+                className="faucet-panel-close"
+                aria-label="Dismiss test tokens panel"
+                onClick={hideFaucetPanel}
+              >
+                ×
+              </button>
+              <div className="faucet-panel-text">
+                <strong>Need test tokens?</strong>
+                <span>Get 10 cUSDCMock to start your duel.</span>
+                <small>Testnet only · No real funds</small>
+              </div>
+              <button
+                type="button"
+                className="faucet-panel-btn"
+                onClick={faucet}
+                disabled={busy === 'faucet'}
+              >
+                {busy === 'faucet' ? '…' : '+ Get Tokens'}
+              </button>
+            </div>
+          )}
           <button
             type="button"
             className="icon-btn sound-btn"
