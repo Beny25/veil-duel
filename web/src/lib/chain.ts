@@ -397,12 +397,22 @@ export async function ensureBscTestnet(): Promise<void> {
   // in-app wallet browsers (OKX) silently hang on a redundant
   // wallet_switchEthereumChain, which froze the balance peek with no
   // prompt and no error.
-  const chainId = (await withTimeout(
-    provider.request({ method: 'eth_chainId' }) as Promise<string>,
+  // WalletConnect's provider answers eth_chainId with a number (97),
+  // injected wallets with a hex string ('0x61') — normalise both.
+  // (Beny's phone hit "(intermediate value)?.toLowerCase is not a
+  // function" here on the first WalletConnect connect, 30 Dec 2026.)
+  const rawChainId = await withTimeout(
+    provider.request({ method: 'eth_chainId' }) as Promise<string | number>,
     10_000,
     '[signer] wallet chain check',
-  ).catch(() => undefined)) as string | undefined;
-  if (chainId?.toLowerCase() === '0x61') return;
+  ).catch(() => undefined);
+  const chainId =
+    typeof rawChainId === 'number'
+      ? `0x${rawChainId.toString(16)}`
+      : typeof rawChainId === 'string'
+        ? rawChainId.toLowerCase()
+        : undefined;
+  if (chainId === '0x61') return;
   try {
     await withTimeout(
       provider.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: '0x61' }] }) as Promise<unknown>,
@@ -410,9 +420,13 @@ export async function ensureBscTestnet(): Promise<void> {
       '[signer] wallet chain switch',
     );
   } catch (e) {
-    // Only a missing-chain error (4902) should fall through to add-chain;
-    // a user rejection or timeout must surface, not trigger another prompt.
-    if ((e as { code?: number })?.code !== 4902) throw e;
+    // A user rejection (4001) or timeout must surface, not trigger
+    // another prompt. Anything else (4902 missing chain from injected
+    // wallets, assorted WalletConnect wallet errors) falls through to
+    // add-chain, then one more switch attempt.
+    const code = (e as { code?: number })?.code;
+    const message = e instanceof Error ? e.message : String(e);
+    if (code === 4001 || /rejected|denied|timed out/i.test(message)) throw e;
     await withTimeout(
       provider.request({
         method: 'wallet_addEthereumChain',
@@ -429,6 +443,11 @@ export async function ensureBscTestnet(): Promise<void> {
       30_000,
       '[signer] wallet add chain',
     );
+    await withTimeout(
+      provider.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: '0x61' }] }) as Promise<unknown>,
+      30_000,
+      '[signer] wallet chain switch',
+    ).catch(() => undefined);
   }
 }
 
