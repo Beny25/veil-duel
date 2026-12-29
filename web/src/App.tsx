@@ -79,6 +79,11 @@ const describeTxError = (e: unknown): TxError => {
     };
   if (/rejected|denied/i.test(raw))
     return { message: '[wallet] Signature rejected in wallet. Nothing was sent.' };
+  if (/missing or invalid.*chainId/i.test(raw))
+    return {
+      message:
+        '[wallet] Your wallet session does not include BSC Testnet (97) yet. Add BNB Smart Chain Testnet in your wallet, then disconnect here and connect again.',
+    };
   if (/reverted/i.test(raw))
     return { hash, message: '[on-chain] Transaction reverted. No stake moved.' };
   if (/insufficient funds/i.test(raw))

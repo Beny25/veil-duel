@@ -312,7 +312,17 @@ async function initWalletConnect(): Promise<WcProvider> {
       const provider = await EthereumProvider.init({
         projectId: REOWN_PROJECT_ID,
         chains: [97],
-        optionalChains: [97],
+        // 56/1 as optional fallbacks: some wallets approve the session
+        // without 97 when BSC Testnet is not added in the wallet yet,
+        // and a session with no approved chain at all is useless. The
+        // add/switch methods let us ask the wallet to add 97 after.
+        optionalChains: [97, 56, 1],
+        optionalMethods: [
+          'wallet_addEthereumChain',
+          'wallet_switchEthereumChain',
+          'eth_signTypedData_v4',
+          'personal_sign',
+        ],
         showQrModal: true,
         rpcMap: { 97: BSC_RPC },
         metadata: {
@@ -343,12 +353,52 @@ export function isWalletConnectActive(): boolean {
   return Boolean(wcProvider?.session);
 }
 
+/** Chains the approved WalletConnect session actually covers. */
+function walletConnectSessionChains(): string[] {
+  const session = wcProvider?.session as
+    | { namespaces?: Record<string, { chains?: string[]; accounts?: string[] }> }
+    | undefined;
+  const ns = session?.namespaces?.eip155;
+  const fromChains = ns?.chains ?? [];
+  const fromAccounts = (ns?.accounts ?? []).map((a) => a.split(':').slice(0, 2).join(':'));
+  return [...new Set([...fromChains, ...fromAccounts])];
+}
+
 /** Open the WalletConnect QR / deep-link flow and return the account. */
 export async function connectWalletConnect(): Promise<Address> {
   const provider = await initWalletConnect();
   const accounts = await provider.enable();
   const account = (accounts[0] ?? provider.accounts[0]) as Address | undefined;
   if (!account) throw new Error('[wallet] WalletConnect returned no account. Try again.');
+  if (!walletConnectSessionChains().includes('eip155:97')) {
+    // Wallet approved the session without BSC Testnet (not added in the
+    // wallet yet). Ask it to add the chain; routed on the session's
+    // current chain, which is the only route WalletConnect accepts.
+    // (Beny's phone: "Missing or invalid. request() chainId:
+    // eip155:97", 30 Dec 2026.)
+    await provider
+      .request({
+        method: 'wallet_addEthereumChain',
+        params: [
+          {
+            chainId: '0x61',
+            chainName: 'BNB Smart Chain Testnet',
+            nativeCurrency: { name: 'tBNB', symbol: 'tBNB', decimals: 18 },
+            rpcUrls: [BSC_RPC],
+            blockExplorerUrls: [EXPLORER],
+          },
+        ],
+      })
+      .catch(() => undefined);
+    if (!walletConnectSessionChains().includes('eip155:97')) {
+      // Drop the chain-less session so the next Connect starts a fresh
+      // pairing instead of silently restoring this dead one.
+      await provider.disconnect().catch(() => undefined);
+      throw new Error(
+        '[wallet] Your wallet session does not include BSC Testnet (97) yet. Add BNB Smart Chain Testnet in your wallet (RPC https://bsc-testnet-rpc.publicnode.com), then disconnect here and connect again.',
+      );
+    }
+  }
   return account;
 }
 
