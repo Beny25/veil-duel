@@ -8,6 +8,9 @@ import {
   PROOF_TXS,
   STAKE,
   USDC_MOCK,
+  activeProvider,
+  connectWalletConnect,
+  disconnectWalletConnect,
   duelAbi,
   type DuelWalletClient,
   ensureBscTestnet,
@@ -18,6 +21,7 @@ import {
   makeWalletClient,
   publicClient,
   readBalanceHandle,
+  restoreWalletConnect,
   short,
   tokenAbi,
   usdcAbi,
@@ -267,8 +271,21 @@ export default function App() {
   // even though the wallet is still connected in OKX/MetaMask.
   useEffect(() => {
     const provider = injectedProvider();
-    if (!provider) return;
     let cancelled = false;
+    if (!provider) {
+      // Plain mobile browser: restore a previous WalletConnect session.
+      void restoreWalletConnect().then((restored) => {
+        if (!cancelled && restored) {
+          setAccount(restored);
+          setBalance(undefined);
+          setChosenStance(undefined);
+          setShowWalletMenu(false);
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
     const applyAccounts = (accounts: Address[]) => {
       if (cancelled) return;
       setAccount(accounts[0]);
@@ -364,7 +381,17 @@ export default function App() {
     setTxError(undefined);
     try {
       const provider = injectedProvider();
-      if (!provider) throw new Error('No injected wallet found. Install MetaMask or Rabby, then reload.');
+      if (!provider) {
+        // No injected wallet (plain mobile browser): WalletConnect
+        // QR / deep-link into the wallet app instead of a dead end.
+        setNotice('Opening WalletConnect — approve in your wallet app.');
+        const wcAccount = await connectWalletConnect();
+        await ensureBscTestnet();
+        setAccount(wcAccount);
+        setBalance(undefined);
+        setNotice('Wallet connected via WalletConnect on BSC Testnet (97). Your cUSDCMock balance stays hidden until you peek.');
+        return;
+      }
       const accounts = (await provider.request({ method: 'eth_requestAccounts' })) as Address[];
       await ensureBscTestnet();
       setAccount(accounts[0]);
@@ -402,6 +429,7 @@ export default function App() {
   async function disconnect() {
     setShowWalletMenu(false);
     try {
+      await disconnectWalletConnect();
       const provider = injectedProvider();
       if (provider) {
         await withTimeout(
@@ -447,8 +475,8 @@ export default function App() {
       // is ever contacted — so re-assert chain 97 and refresh the active
       // account right before signing, not just at connect time.
       await ensureBscTestnet();
-      const provider = injectedProvider();
-      if (!provider) throw new Error('No injected wallet found. Install MetaMask or Rabby, then reload.');
+      const provider = activeProvider();
+      if (!provider) throw new Error('No wallet connected. Connect a wallet, then try again.');
       // eth_accounts first: re-requesting accounts on every peek can hang
       // silently in in-app wallet browsers even when already connected.
       let accounts = (await withTimeout(

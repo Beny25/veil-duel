@@ -284,11 +284,99 @@ export function injectedProvider(): EIP1193Provider | undefined {
   return typeof window !== 'undefined' ? window.ethereum : undefined;
 }
 
+/**
+ * WalletConnect (Reown) for plain mobile browsers with no injected
+ * wallet: QR on desktop, deep-link into the wallet app on phones.
+ * The project ID is a public identifier (it ships in the frontend
+ * bundle by design); the domain allowlist in the Reown dashboard is
+ * what stops other sites reusing it. Added 30 Dec 2026 at Beny's ask.
+ */
+export const REOWN_PROJECT_ID = '5194488ab401df6dd9c95f1e360d29b4';
+
+type WcProvider = EIP1193Provider & {
+  accounts: string[];
+  session?: unknown;
+  enable: () => Promise<string[]>;
+  disconnect: () => Promise<void>;
+  on: (event: string, listener: (...args: never[]) => void) => void;
+};
+
+let wcProvider: WcProvider | undefined;
+let wcPromise: Promise<WcProvider> | undefined;
+
+async function initWalletConnect(): Promise<WcProvider> {
+  if (wcProvider) return wcProvider;
+  if (!wcPromise) {
+    wcPromise = (async () => {
+      const { EthereumProvider } = await import('@walletconnect/ethereum-provider');
+      const provider = await EthereumProvider.init({
+        projectId: REOWN_PROJECT_ID,
+        chains: [97],
+        optionalChains: [97],
+        showQrModal: true,
+        rpcMap: { 97: BSC_RPC },
+        metadata: {
+          name: 'Veil Duel',
+          description: 'Confidential P2P stake settlement on BNB Chain testnet',
+          url: 'https://veil-duel-wheat.vercel.app',
+          icons: ['https://veil-duel-wheat.vercel.app/logo-veil-duel.png'],
+        },
+      });
+      wcProvider = provider as unknown as WcProvider;
+      return wcProvider;
+    })();
+    wcPromise.catch(() => {
+      wcPromise = undefined;
+    });
+  }
+  return wcPromise;
+}
+
+/** Provider that should sign right now: a live WalletConnect session
+ *  wins, otherwise the injected wallet. */
+export function activeProvider(): EIP1193Provider | undefined {
+  if (wcProvider?.session) return wcProvider;
+  return injectedProvider();
+}
+
+export function isWalletConnectActive(): boolean {
+  return Boolean(wcProvider?.session);
+}
+
+/** Open the WalletConnect QR / deep-link flow and return the account. */
+export async function connectWalletConnect(): Promise<Address> {
+  const provider = await initWalletConnect();
+  const accounts = await provider.enable();
+  const account = (accounts[0] ?? provider.accounts[0]) as Address | undefined;
+  if (!account) throw new Error('[wallet] WalletConnect returned no account. Try again.');
+  return account;
+}
+
+/** Restore a previous WalletConnect session after refresh, if any.
+ *  Only initialises the (heavy) WC bundle when a session marker from a
+ *  previous visit exists, so injected-wallet visitors never pay for it. */
+export async function restoreWalletConnect(): Promise<Address | undefined> {
+  try {
+    const hasSession = Object.keys(localStorage).some((k) => k.startsWith('wc@2:'));
+    if (!hasSession) return undefined;
+    const provider = await initWalletConnect();
+    if (!provider.session) return undefined;
+    return provider.accounts[0] as Address | undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function disconnectWalletConnect(): Promise<void> {
+  if (!wcProvider?.session) return;
+  await wcProvider.disconnect().catch(() => undefined);
+}
+
 export type DuelWalletClient = WalletClient<CustomTransport, typeof bscTestnet, Account>;
 
 export function makeWalletClient(account: Address): DuelWalletClient {
-  const provider = injectedProvider();
-  if (!provider) throw new Error('No injected wallet found. Install MetaMask or Rabby, then reload.');
+  const provider = activeProvider();
+  if (!provider) throw new Error('No wallet connected. Connect a wallet, then try again.');
   return createWalletClient({ account, chain: bscTestnet, transport: custom(provider) });
 }
 
@@ -303,8 +391,8 @@ export function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promis
 }
 
 export async function ensureBscTestnet(): Promise<void> {
-  const provider = injectedProvider();
-  if (!provider) throw new Error('No injected wallet found. Install MetaMask or Rabby, then reload.');
+  const provider = activeProvider();
+  if (!provider) throw new Error('No wallet connected. Connect a wallet, then try again.');
   // Already on BSC testnet: do not ask the wallet to switch again. Some
   // in-app wallet browsers (OKX) silently hang on a redundant
   // wallet_switchEthereumChain, which froze the balance peek with no
