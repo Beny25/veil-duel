@@ -295,7 +295,13 @@ export const REOWN_PROJECT_ID = '5194488ab401df6dd9c95f1e360d29b4';
 
 type WcProvider = EIP1193Provider & {
   accounts: string[];
-  session?: unknown;
+  chainId: number;
+  signer: {
+    request: (args: { method: string; params?: unknown }, chain?: string) => Promise<unknown>;
+  };
+  session?: {
+    namespaces?: Record<string, { chains?: string[]; accounts?: string[] }>;
+  };
   enable: () => Promise<string[]>;
   disconnect: () => Promise<void>;
   on: (event: string, listener: (...args: never[]) => void) => void;
@@ -353,10 +359,44 @@ export function isWalletConnectActive(): boolean {
   return Boolean(wcProvider?.session);
 }
 
-/** Open the WalletConnect QR / deep-link flow and return the account. */
+function wcSessionChains(provider: WcProvider): string[] {
+  const ns = provider.session?.namespaces?.eip155;
+  const fromAccounts = (ns?.accounts ?? []).map((a) => a.split(':').slice(0, 2).join(':'));
+  return [...new Set([...(ns?.chains ?? []), ...fromAccounts])];
+}
+
+/**
+ * Open the WalletConnect QR / deep-link flow and return the account.
+ * If the wallet approved the session without BSC Testnet (network not
+ * added in the wallet yet), every provider.request() dies locally with
+ * "Missing or invalid. request() chainId: eip155:97" before reaching
+ * the wallet — including the add-network request itself. So the
+ * add-network request goes through the universal signer routed on a
+ * chain the session does cover; after the wallet adds 97 we poll the
+ * session, and if it never learns the chain we re-pair once (the
+ * wallet has the network now, so the fresh session includes it).
+ */
 export async function connectWalletConnect(): Promise<Address> {
   const provider = await initWalletConnect();
-  const accounts = await provider.enable();
+  let accounts = await provider.enable();
+  if (!wcSessionChains(provider).includes('eip155:97')) {
+    const routeChain = wcSessionChains(provider)[0] ?? 'eip155:1';
+    await withTimeout(
+      provider.signer.request(
+        { method: 'wallet_addEthereumChain', params: [BSC_TESTNET_ADD_PARAMS] },
+        routeChain,
+      ),
+      60_000,
+      '[signer] wallet add chain',
+    );
+    for (let i = 0; i < 15 && !wcSessionChains(provider).includes('eip155:97'); i++) {
+      await sleep(1_000);
+    }
+    if (!wcSessionChains(provider).includes('eip155:97')) {
+      await provider.disconnect().catch(() => undefined);
+      accounts = await provider.enable();
+    }
+  }
   const account = (accounts[0] ?? provider.accounts[0]) as Address | undefined;
   if (!account) throw new Error('[wallet] WalletConnect returned no account. Try again.');
   return account;
