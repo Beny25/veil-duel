@@ -353,52 +353,12 @@ export function isWalletConnectActive(): boolean {
   return Boolean(wcProvider?.session);
 }
 
-/** Chains the approved WalletConnect session actually covers. */
-function walletConnectSessionChains(): string[] {
-  const session = wcProvider?.session as
-    | { namespaces?: Record<string, { chains?: string[]; accounts?: string[] }> }
-    | undefined;
-  const ns = session?.namespaces?.eip155;
-  const fromChains = ns?.chains ?? [];
-  const fromAccounts = (ns?.accounts ?? []).map((a) => a.split(':').slice(0, 2).join(':'));
-  return [...new Set([...fromChains, ...fromAccounts])];
-}
-
 /** Open the WalletConnect QR / deep-link flow and return the account. */
 export async function connectWalletConnect(): Promise<Address> {
   const provider = await initWalletConnect();
   const accounts = await provider.enable();
   const account = (accounts[0] ?? provider.accounts[0]) as Address | undefined;
   if (!account) throw new Error('[wallet] WalletConnect returned no account. Try again.');
-  if (!walletConnectSessionChains().includes('eip155:97')) {
-    // Wallet approved the session without BSC Testnet (not added in the
-    // wallet yet). Ask it to add the chain; routed on the session's
-    // current chain, which is the only route WalletConnect accepts.
-    // (Beny's phone: "Missing or invalid. request() chainId:
-    // eip155:97", 30 Dec 2026.)
-    await provider
-      .request({
-        method: 'wallet_addEthereumChain',
-        params: [
-          {
-            chainId: '0x61',
-            chainName: 'BNB Smart Chain Testnet',
-            nativeCurrency: { name: 'tBNB', symbol: 'tBNB', decimals: 18 },
-            rpcUrls: [BSC_RPC],
-            blockExplorerUrls: [EXPLORER],
-          },
-        ],
-      })
-      .catch(() => undefined);
-    if (!walletConnectSessionChains().includes('eip155:97')) {
-      // Drop the chain-less session so the next Connect starts a fresh
-      // pairing instead of silently restoring this dead one.
-      await provider.disconnect().catch(() => undefined);
-      throw new Error(
-        '[wallet] Your wallet session does not include BSC Testnet (97) yet. Add BNB Smart Chain Testnet in your wallet (RPC https://bsc-testnet-rpc.publicnode.com), then disconnect here and connect again.',
-      );
-    }
-  }
   return account;
 }
 
@@ -440,65 +400,87 @@ export function withTimeout<T>(p: Promise<T>, ms: number, label: string): Promis
   ]);
 }
 
-export async function ensureBscTestnet(): Promise<void> {
-  const provider = activeProvider();
-  if (!provider) throw new Error('No wallet connected. Connect a wallet, then try again.');
-  // Already on BSC testnet: do not ask the wallet to switch again. Some
-  // in-app wallet browsers (OKX) silently hang on a redundant
-  // wallet_switchEthereumChain, which froze the balance peek with no
-  // prompt and no error.
-  // WalletConnect's provider answers eth_chainId with a number (97),
-  // injected wallets with a hex string ('0x61') — normalise both.
-  // (Beny's phone hit "(intermediate value)?.toLowerCase is not a
-  // function" here on the first WalletConnect connect, 30 Dec 2026.)
-  const rawChainId = await withTimeout(
+const BSC_TESTNET_ADD_PARAMS = {
+  chainId: '0x61',
+  chainName: 'BNB Smart Chain Testnet',
+  nativeCurrency: { name: 'tBNB', symbol: 'tBNB', decimals: 18 },
+  rpcUrls: [BSC_RPC],
+  blockExplorerUrls: [EXPLORER],
+};
+
+/** Current chain as hex. WalletConnect answers eth_chainId with a
+ *  number (97), injected wallets with a hex string ('0x61') — and a
+ *  WalletConnect session that does not cover 97 throws instead of
+ *  answering, which reads as "not on 97" here. */
+async function readChainIdHex(provider: EIP1193Provider): Promise<string | undefined> {
+  const raw = await withTimeout(
     provider.request({ method: 'eth_chainId' }) as Promise<string | number>,
     10_000,
     '[signer] wallet chain check',
   ).catch(() => undefined);
-  const chainId =
-    typeof rawChainId === 'number'
-      ? `0x${rawChainId.toString(16)}`
-      : typeof rawChainId === 'string'
-        ? rawChainId.toLowerCase()
-        : undefined;
-  if (chainId === '0x61') return;
-  try {
-    await withTimeout(
+  if (typeof raw === 'number') return `0x${raw.toString(16)}`;
+  if (typeof raw === 'string') return raw.toLowerCase();
+  return undefined;
+}
+
+/**
+ * Land the wallet on BSC Testnet (97) and prove it before returning:
+ * already there -> done (a redundant switch hangs some in-app wallet
+ * browsers, OKX froze the balance peek that way); wrong chain ->
+ * switch; chain missing in the wallet -> ask the wallet to add it
+ * (name/RPC/symbol/explorer supplied), then switch; finally re-read
+ * eth_chainId until it says 97 or fail with a labelled error. The app
+ * never continues on an unverified chain. (Beny, 30 Dec 2026:
+ * "aplikasi yang minta tambahkan jaringannya otomatis, lalu pindah
+ * dan verifikasi chain 97 sebelum lanjut".)
+ */
+export async function ensureBscTestnet(): Promise<void> {
+  const provider = activeProvider();
+  if (!provider) throw new Error('No wallet connected. Connect a wallet, then try again.');
+  if ((await readChainIdHex(provider)) === '0x61') return;
+
+  const switchChain = () =>
+    withTimeout(
       provider.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: '0x61' }] }) as Promise<unknown>,
-      30_000,
+      60_000,
       '[signer] wallet chain switch',
     );
-  } catch (e) {
-    // A user rejection (4001) or timeout must surface, not trigger
-    // another prompt. Anything else (4902 missing chain from injected
-    // wallets, assorted WalletConnect wallet errors) falls through to
-    // add-chain, then one more switch attempt.
-    const code = (e as { code?: number })?.code;
-    const message = e instanceof Error ? e.message : String(e);
-    if (code === 4001 || /rejected|denied|timed out/i.test(message)) throw e;
-    await withTimeout(
-      provider.request({
-        method: 'wallet_addEthereumChain',
-        params: [
-          {
-            chainId: '0x61',
-            chainName: 'BNB Smart Chain Testnet',
-            nativeCurrency: { name: 'tBNB', symbol: 'tBNB', decimals: 18 },
-            rpcUrls: [BSC_RPC],
-            blockExplorerUrls: [EXPLORER],
-          },
-        ],
-      }) as Promise<unknown>,
-      30_000,
+  const addChain = () =>
+    withTimeout(
+      provider.request({ method: 'wallet_addEthereumChain', params: [BSC_TESTNET_ADD_PARAMS] }) as Promise<unknown>,
+      60_000,
       '[signer] wallet add chain',
     );
-    await withTimeout(
-      provider.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: '0x61' }] }) as Promise<unknown>,
-      30_000,
-      '[signer] wallet chain switch',
-    ).catch(() => undefined);
+
+  try {
+    await switchChain();
+  } catch (e) {
+    // A user rejection (4001) must surface, not trigger another prompt.
+    // Anything else (4902 missing chain, WalletConnect session without
+    // 97, assorted wallet errors) means: ask the wallet to add the
+    // network, then switch to it.
+    const code = (e as { code?: number })?.code;
+    const message = e instanceof Error ? e.message : String(e);
+    if (code === 4001 || /rejected|denied/i.test(message)) throw e;
+    await addChain();
+    // MetaMask switches to a freshly added chain itself; WalletConnect
+    // sessions learn the new chain asynchronously. Give the session a
+    // moment, then switch explicitly if still needed.
+    for (let i = 0; i < 10; i++) {
+      if ((await readChainIdHex(provider)) === '0x61') return;
+      await sleep(1_000);
+    }
+    await switchChain().catch(() => undefined);
   }
+
+  // Verify, do not assume: poll eth_chainId until it reports 97.
+  for (let i = 0; i < 10; i++) {
+    if ((await readChainIdHex(provider)) === '0x61') return;
+    await sleep(1_000);
+  }
+  throw new Error(
+    '[wallet] Still not on BSC Testnet (97). Switch to BNB Smart Chain Testnet in your wallet, then tap Try Again.',
+  );
 }
 
 type FhevmClient = ReturnType<typeof createFhevmClient>;

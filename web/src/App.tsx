@@ -389,7 +389,7 @@ export default function App() {
       if (!provider) {
         // No injected wallet (plain mobile browser): WalletConnect
         // QR / deep-link into the wallet app instead of a dead end.
-        setNotice('Opening WalletConnect — approve in your wallet app.');
+        setNotice('Opening WalletConnect — approve in your wallet app. If asked, approve adding BNB Smart Chain Testnet too.');
         const wcAccount = await connectWalletConnect();
         await ensureBscTestnet();
         setAccount(wcAccount);
